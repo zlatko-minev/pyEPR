@@ -11,9 +11,11 @@ Copyright Zlatko Minev, Zaki Leghtas, and the pyEPR team
 
 from __future__ import print_function  # Python 2.7 and 3 compatibility
 
-from typing import List
+from typing import Any, List, Mapping, Optional, Sequence, Union
+import os
 import pickle
 import sys
+import tempfile
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -58,7 +60,7 @@ class HamiltonianResultsContainer(OrderedDict):
 
     file_name_extra = " HamiltonianResultsContainer.npz"
 
-    def __init__(self, dict_file=None, data_dir=None):
+    def __init__(self, dict_file=None, data_dir=None, in_memory: bool = False):
         """input:
         dict file - 1. either None to create an empty results hamiltonian as
                     as was done in the original code
@@ -72,15 +74,20 @@ class HamiltonianResultsContainer(OrderedDict):
 
          data_dir -  the directory in which the file is to be saved or loaded
                      from, defaults to the config.root_dir
+         in_memory - if True and dict_file is None, avoid touching disk on
+                     construction or automatic internal save() calls unless an
+                     explicit filename is supplied to save(filename=...).
         """
 
         super().__init__()
 
         self.sort_index = True  # for retrieval
+        self._in_memory = bool(in_memory)
 
         if data_dir is None:
+            base_root = Path(tempfile.gettempdir()) / "pyEPR" if self._in_memory else Path(config.root_dir)
             data_dir = (
-                Path(config.root_dir)
+                base_root
                 / "temp"
                 / time.strftime("%Y-%m-%d %H-%M-%S", time.localtime())
             )
@@ -88,7 +95,7 @@ class HamiltonianResultsContainer(OrderedDict):
         data_dir = Path(data_dir).resolve()
         file_name = data_dir.stem
         directory = data_dir.parents[0]
-        if not directory.is_dir():
+        if not self._in_memory and not directory.is_dir():
             directory.mkdir(parents=True, exist_ok=True)
 
         if dict_file is None:
@@ -118,8 +125,11 @@ class HamiltonianResultsContainer(OrderedDict):
         """
 
         if filename is None:
+            if getattr(self, "_in_memory", False):
+                return None
             filename = self.file_name
 
+        Path(filename).parent.mkdir(parents=True, exist_ok=True)
         np.savez(filename, Res_Hamil=dict(self))
         return filename
 
@@ -267,21 +277,43 @@ class QuantumAnalysis(object):
         do_print_info=True,
         Res_hamil_filename=None,
     ):
-
-        self.data_filename = data_filename
-        self.results = HamiltonianResultsContainer(
-            dict_file=Res_hamil_filename, data_dir=data_filename
-        )
-
         with open(str(data_filename), "rb") as handle:
             # Contain everything: project_info and results
-            self.data = Dict(pickle.load(handle))
+            data = Dict(pickle.load(handle))
+
+        self._populate_from_data(
+            data=data,
+            data_filename=data_filename,
+            variations=variations,
+            do_print_info=do_print_info,
+            Res_hamil_filename=Res_hamil_filename,
+            in_memory=False,
+        )
+
+    def _populate_from_data(
+        self,
+        data: Dict,
+        data_filename=None,
+        variations: list = None,
+        do_print_info: bool = True,
+        Res_hamil_filename=None,
+        in_memory: bool = False,
+        renorm_pj: Any = None,
+    ):
+        """Initialize QuantumAnalysis attributes from an in-memory ``data`` mapping."""
+        self.data_filename = data_filename
+        self.results = HamiltonianResultsContainer(
+            dict_file=Res_hamil_filename,
+            data_dir=data_filename,
+            in_memory=in_memory and (Res_hamil_filename is None) and (data_filename is None),
+        )
+        self.data = data if isinstance(data, Dict) else Dict(data)
 
         # Reverse from variations on outside to on inside
         results = DistributedAnalysis.results_variations_on_inside(self.data.results)
 
         # Convenience functions
-        self.variations = variations or list(self.data.results.keys())
+        self.variations = [str(v) for v in variations] if variations is not None else list(self.data.results.keys())
         self._hfss_variables = results["hfss_variables"]
         self.freqs_hfss = results["freqs_hfss_GHz"]
         self.Qs = results["Qs"]
@@ -305,7 +337,7 @@ class QuantumAnalysis(object):
         self.convergence_f_pass = results["convergence_f_pass"]
 
         self.n_modes = len(self.modes[self.variations[0]])
-        self._renorm_pj = config.epr.renorm_pj
+        self._renorm_pj = config.epr.renorm_pj if renorm_pj is None else renorm_pj
 
         # Unique variation params -- make a get function
         dum = DataFrame_col_diff(self._hfss_variables)
@@ -314,13 +346,380 @@ class QuantumAnalysis(object):
             self.Num_hfss_vars_diff_idx = len(
                 self.hfss_vars_diff_idx[self.hfss_vars_diff_idx == True]
             )
-        except:
-            e = sys.exc_info()[0]
-            logger.warning("<p>Error: %s</p>" % e)
+        except Exception:
             self.Num_hfss_vars_diff_idx = 0
 
         if do_print_info:
             self.print_info()
+
+    @classmethod
+    def from_arrays(
+        cls,
+        freqs_GHz: Optional[Sequence[float]] = None,
+        Ljs_H: Optional[Any] = None,
+        p_signed: Optional[Any] = None,
+        *,
+        Qs: Optional[Sequence[float]] = None,
+        Cjs_F: Optional[Any] = None,
+        p_cap: Optional[Any] = None,
+        junction_names: Optional[Sequence[str]] = None,
+        mode_names: Optional[Sequence[Any]] = None,
+        variables: Optional[Mapping[str, Any]] = None,
+        variation: str = "0",
+        Qm_coupling: Optional[Any] = None,
+        dissipatives: Optional[Mapping[str, Sequence[float]]] = None,
+        ansys_energies: Optional[Mapping[int, Mapping[str, float]]] = None,
+        sols: Optional[Mapping[int, Mapping[str, float]]] = None,
+        mesh=None,
+        convergence=None,
+        convergence_f_pass=None,
+        project_name: str = "pyepr_arrays",
+        design_name: str = "pyepr_design",
+        method_name: str = "from_arrays",
+        renorm_pj: Any = None,
+        do_print_info: bool = False,
+        data_filename: Optional[Union[str, os.PathLike]] = None,
+        Res_hamil_filename: Optional[Union[str, os.PathLike]] = None,
+        variations_data: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    ) -> "QuantumAnalysis":
+        """Construct a :class:`QuantumAnalysis` directly from solver-neutral arrays.
+
+        Accepts eigenmode frequencies, Josephson inductances, signed energy
+        participation ratios ``p_signed`` (plus optional quality factors,
+        junction capacitances, external Qs, and sweep variables) from any
+        electromagnetic backend — such as AWS Palace, ``scikit-fem``,
+        ElmerFEM, or analytic circuit models — without requiring an Ansys
+        session or on-disk intermediate files.
+
+        Parameters
+        ----------
+        freqs_GHz : sequence of float, optional
+            Bare linearized eigenmode frequencies in GHz, shape ``(M,)``.
+            Required unless ``variations_data`` is supplied.
+        Ljs_H : sequence of float or mapping, optional
+            Josephson junction inductances in henries, shape ``(J,)`` or
+            ``{junction_name: Lj_H}``.
+        p_signed : array_like, optional
+            Signed inductive participation matrix ``s_mj * p_mj``, shape
+            ``(M, J)`` (or ``(M,)`` when ``J == 1``).  Magnitudes are stored
+            in ``PM`` and signs in ``SM``.
+        Qs : sequence of float, optional
+            Total quality factors per mode, shape ``(M,)``.  Defaults to
+            ``np.inf`` (lossless).
+        Cjs_F : sequence of float, mapping, or float, optional
+            Junction capacitances in farads, shape ``(J,)``.  Defaults to 0.
+        p_cap : array_like, optional
+            Capacitive junction participation matrix, shape ``(M, J)``.
+            Defaults to 0.
+        junction_names : sequence of str, optional
+            Junction labels of length ``J``.  Inferred from ``Ljs_H`` keys if
+            a mapping, or defaulted to ``['jj_0', ...]``.
+        mode_names : sequence, optional
+            Optional human-readable mode labels stored in ``project_info``.
+        variables : mapping, optional
+            Design/sweep variables for this variation (stored as
+            ``hfss_variables`` so ``get_frequencies(swp_variable=...)`` and
+            ``plot_hamiltonian_results`` work identically to Ansys sweeps).
+        variation : str, optional
+            Variation key for single-variation construction.  Default ``"0"``.
+        Qm_coupling : array_like or mapping, optional
+            Per-mode external/coupling quality factors.
+        dissipatives : mapping, optional
+            Extra per-mode loss columns stored into ``sols``, e.g.
+            ``{"p_surf_1": [...], "Q_surf_1": [...]}``.
+        renorm_pj : bool or int or None, optional
+            Override ``config.epr.renorm_pj`` (for example ``False`` when
+            exact pre-normalized participations are supplied).
+        do_print_info : bool, optional
+            Print variation summary table.  Default ``False``.
+        data_filename : str or path-like, optional
+            If supplied, persists the constructed archive in pickle/HDF5
+            standard format via :func:`pickle.dump`.
+        variations_data : mapping, optional
+            Optional ``{variation_label: spec_dict}`` mapping for building a
+            multi-variation sweep in one call.  Each ``spec_dict`` may specify
+            ``freqs_GHz``, ``Ljs_H``, ``p_signed`` and optionally ``Qs``,
+            ``Cjs_F``, ``p_cap``, ``variables``, ``Qm_coupling``,
+            ``dissipatives``, ``ansys_energies``, ``sols``, ``mesh``,
+            ``convergence``, ``convergence_f_pass``.  Missing keys fall back
+            to top-level arguments.
+
+        Returns
+        -------
+        QuantumAnalysis
+            Ready-to-analyze instance supporting ``analyze_variation``,
+            ``analyze_all_variations``, ``get_frequencies``, ``get_chis``,
+            and ``plot_hamiltonian_results``.
+        """
+        if variations_data is None:
+            if freqs_GHz is None or Ljs_H is None or p_signed is None:
+                raise ValueError(
+                    "Provide either (freqs_GHz, Ljs_H, p_signed) or variations_data."
+                )
+            specs_map: "OrderedDict[str, Mapping[str, Any]]" = OrderedDict(
+                [
+                    (
+                        str(variation),
+                        {
+                            "freqs_GHz": freqs_GHz,
+                            "Ljs_H": Ljs_H,
+                            "p_signed": p_signed,
+                            "Qs": Qs,
+                            "Cjs_F": Cjs_F,
+                            "p_cap": p_cap,
+                            "junction_names": junction_names,
+                            "mode_names": mode_names,
+                            "variables": variables,
+                            "Qm_coupling": Qm_coupling,
+                            "dissipatives": dissipatives,
+                            "ansys_energies": ansys_energies,
+                            "sols": sols,
+                            "mesh": mesh,
+                            "convergence": convergence,
+                            "convergence_f_pass": convergence_f_pass,
+                        },
+                    )
+                ]
+            )
+        else:
+            if not isinstance(variations_data, Mapping) or not variations_data:
+                raise ValueError("variations_data must be a non-empty mapping.")
+            specs_map = OrderedDict((str(k), v) for k, v in variations_data.items())
+
+        results_all = OrderedDict()
+        pinfo_junctions = Dict()
+        pinfo_mode_names = None
+
+        for var_key, spec in specs_map.items():
+            f_raw = spec.get("freqs_GHz", freqs_GHz)
+            l_raw = spec.get("Ljs_H", Ljs_H)
+            p_raw = spec.get("p_signed", p_signed)
+            if f_raw is None or l_raw is None or p_raw is None:
+                raise ValueError(
+                    f"Variation {var_key!r} is missing freqs_GHz, Ljs_H, or p_signed."
+                )
+
+            freqs_arr = np.asarray(f_raw, dtype=np.float64).ravel()
+            if freqs_arr.size == 0 or not np.all(np.isfinite(freqs_arr)) or np.any(freqs_arr <= 0.0):
+                raise ValueError(
+                    f"Variation {var_key!r}: freqs_GHz must be finite and strictly positive."
+                )
+            n_modes = int(freqs_arr.size)
+
+            jnames_spec = spec.get("junction_names", junction_names)
+            if isinstance(l_raw, Mapping):
+                l_keys = [str(k) for k in l_raw.keys()]
+                l_arr = np.asarray([float(l_raw[k]) for k in l_raw.keys()], dtype=np.float64)
+                jnames = list(jnames_spec) if jnames_spec is not None else l_keys
+            else:
+                l_arr = np.atleast_1d(np.asarray(l_raw, dtype=np.float64)).ravel()
+                jnames = (
+                    [str(x) for x in jnames_spec]
+                    if jnames_spec is not None
+                    else [f"jj_{j}" for j in range(l_arr.size)]
+                )
+
+            n_juncs = int(l_arr.size)
+            if n_juncs == 0 or not np.all(np.isfinite(l_arr)) or np.any(l_arr <= 0.0):
+                raise ValueError(
+                    f"Variation {var_key!r}: Ljs_H must be finite and strictly positive."
+                )
+            if len(jnames) != n_juncs:
+                raise ValueError(
+                    f"Variation {var_key!r}: len(junction_names)={len(jnames)} != len(Ljs_H)={n_juncs}."
+                )
+
+            p_arr = np.asarray(p_raw, dtype=np.float64)
+            if p_arr.ndim == 1 and n_juncs == 1 and p_arr.size == n_modes:
+                p_arr = p_arr.reshape(n_modes, 1)
+            if p_arr.shape != (n_modes, n_juncs) or not np.all(np.isfinite(p_arr)):
+                raise ValueError(
+                    f"Variation {var_key!r}: p_signed must have finite shape {(n_modes, n_juncs)}, got {p_arr.shape}."
+                )
+
+            q_raw = spec.get("Qs", Qs)
+            if q_raw is None:
+                q_arr = np.full(n_modes, np.inf, dtype=np.float64)
+            else:
+                q_arr = np.asarray(q_raw, dtype=np.float64).ravel()
+                if q_arr.shape != (n_modes,):
+                    raise ValueError(
+                        f"Variation {var_key!r}: Qs must have shape {(n_modes,)}, got {q_arr.shape}."
+                    )
+
+            c_raw = spec.get("Cjs_F", Cjs_F)
+            if c_raw is None:
+                c_arr = np.zeros(n_juncs, dtype=np.float64)
+            elif isinstance(c_raw, Mapping):
+                c_arr = np.asarray([float(c_raw.get(jn, 0.0)) for jn in jnames], dtype=np.float64)
+            else:
+                c_tmp = np.asarray(c_raw, dtype=np.float64)
+                if c_tmp.ndim == 0:
+                    c_arr = np.full(n_juncs, float(c_tmp), dtype=np.float64)
+                else:
+                    c_arr = c_tmp.ravel()
+            if c_arr.shape != (n_juncs,) or not np.all(np.isfinite(c_arr)) or np.any(c_arr < 0.0):
+                raise ValueError(
+                    f"Variation {var_key!r}: Cjs_F must be non-negative and finite with shape {(n_juncs,)}."
+                )
+
+            pcap_raw = spec.get("p_cap", p_cap)
+            if pcap_raw is None:
+                pcap_arr = np.zeros((n_modes, n_juncs), dtype=np.float64)
+            else:
+                pcap_arr = np.asarray(pcap_raw, dtype=np.float64)
+                if pcap_arr.ndim == 1 and n_juncs == 1 and pcap_arr.size == n_modes:
+                    pcap_arr = pcap_arr.reshape(n_modes, 1)
+                if pcap_arr.shape != (n_modes, n_juncs) or not np.all(np.isfinite(pcap_arr)):
+                    raise ValueError(
+                        f"Variation {var_key!r}: p_cap must have shape {(n_modes, n_juncs)}, got {pcap_arr.shape}."
+                    )
+
+            pm_abs = np.abs(p_arr)
+            sm_arr = np.where(p_arr < 0.0, -1, 1).astype(np.int64)
+            pcap_abs = np.abs(pcap_arr)
+
+            if not pinfo_junctions:
+                for j, jn in enumerate(jnames):
+                    pinfo_junctions[jn] = Dict(Lj_henries=float(l_arr[j]), Cj_farads=float(c_arr[j]))
+            if pinfo_mode_names is None and spec.get("mode_names", mode_names) is not None:
+                pinfo_mode_names = list(spec.get("mode_names", mode_names))
+
+            Ljs_s = pd.Series({jn: float(l_arr[j]) for j, jn in enumerate(jnames)}, dtype="float64")
+            Cjs_s = pd.Series({jn: float(c_arr[j]) for j, jn in enumerate(jnames)}, dtype="float64")
+            freqs_s = pd.Series({m: float(freqs_arr[m]) for m in range(n_modes)}, dtype="float64")
+            Qs_s = pd.Series({m: float(q_arr[m]) for m in range(n_modes)}, dtype="float64")
+
+            qm_raw = spec.get("Qm_coupling", Qm_coupling)
+            diss_raw = spec.get("dissipatives", dissipatives) or {}
+            energies_raw = spec.get("ansys_energies", ansys_energies) or {}
+            sols_raw = spec.get("sols", sols) or {}
+
+            Om = OrderedDict()
+            Pm = OrderedDict()
+            Pm_cap = OrderedDict()
+            Sm = OrderedDict()
+            Qm_coup = OrderedDict()
+            SOL = OrderedDict()
+            I_peak = OrderedDict()
+            V_peak = OrderedDict()
+            energies_out = OrderedDict()
+
+            for m in range(n_modes):
+                omega = 2.0 * np.pi * float(freqs_arr[m]) * 1e9
+                Om[m] = pd.Series({"freq_GHz": float(freqs_arr[m])}, dtype="float64")
+                Pm[m] = pd.Series({jn: float(pm_abs[m, j]) for j, jn in enumerate(jnames)}, dtype="float64")
+                Pm_cap[m] = pd.Series({jn: float(pcap_abs[m, j]) for j, jn in enumerate(jnames)}, dtype="float64")
+                Sm[m] = pd.Series({f"s_{jn}": int(sm_arr[m, j]) for j, jn in enumerate(jnames)}, dtype="int64")
+
+                # Reconstruct gauge-consistent peak junction current & voltage for 1 J normalization
+                i_row, v_row = OrderedDict(), OrderedDict()
+                for j, jn in enumerate(jnames):
+                    sgn = float(sm_arr[m, j])
+                    i_mag = float(np.sqrt(2.0 * pm_abs[m, j] / l_arr[j]))
+                    i_row[jn] = sgn * i_mag
+                    v_row[jn] = sgn * omega * l_arr[j] * i_mag
+                I_peak[m] = pd.Series(i_row, dtype="float64")
+                V_peak[m] = pd.Series(v_row, dtype="float64")
+
+                qc_row = OrderedDict()
+                if isinstance(qm_raw, Mapping):
+                    for qk, qv in qm_raw.items():
+                        arr_q = np.asarray(qv, dtype=np.float64).ravel()
+                        qc_row[str(qk)] = float(arr_q[m])
+                elif qm_raw is not None:
+                    q_mat = np.atleast_2d(np.asarray(qm_raw, dtype=np.float64))
+                    for j, jn in enumerate(jnames):
+                        col_idx = min(j, q_mat.shape[1] - 1)
+                        qc_row[f"Q_coupling_{jn}"] = float(q_mat[m, col_idx])
+                else:
+                    for jn in jnames:
+                        qc_row[f"Q_coupling_{jn}"] = float(q_arr[m])
+                Qm_coup[m] = pd.Series(qc_row, dtype="float64")
+
+                if m in energies_raw:
+                    energies_out[m] = dict(energies_raw[m])
+                    u_h = float(energies_out[m].get("U_H", max(1.0 - float(np.sum(pm_abs[m])), 0.0)))
+                    u_e = float(energies_out[m].get("U_E", max(1.0 - float(np.sum(pcap_abs[m])), 0.0)))
+                else:
+                    u_h = float(max(1.0 - float(np.sum(pm_abs[m])), 0.0))
+                    u_e = float(max(1.0 - float(np.sum(pcap_abs[m])), 0.0))
+                    energies_out[m] = {
+                        "U_E": u_e,
+                        "U_H": u_h,
+                        "U_tot_cap": 1.0,
+                        "U_tot_ind": 1.0,
+                        "U_norm": 1.0,
+                    }
+
+                sol_dict = {"U_H": u_h, "U_E": u_e}
+                if m in sols_raw:
+                    sol_dict.update({str(k): float(v) for k, v in sols_raw[m].items()})
+                for dk, dv in diss_raw.items():
+                    arr_d = np.asarray(dv, dtype=np.float64).ravel()
+                    sol_dict[str(dk)] = float(arr_d[m])
+                SOL[m] = pd.Series(sol_dict, dtype="float64")
+
+            vars_spec = spec.get("variables", variables) or {}
+            hfss_vars = pd.Series(
+                {
+                    (str(k) if str(k).startswith("_") else f"_{k}"): v
+                    for k, v in vars_spec.items()
+                },
+                dtype="object",
+            )
+            if hfss_vars.empty and len(specs_map) > 1:
+                hfss_vars = pd.Series({"_variation": var_key}, dtype="object")
+
+            var_res = Dict()
+            var_res["Pm"] = pd.DataFrame(Pm).transpose()
+            var_res["Pm_cap"] = pd.DataFrame(Pm_cap).transpose()
+            var_res["Sm"] = pd.DataFrame(Sm).transpose()
+            var_res["Om"] = pd.DataFrame(Om)
+            var_res["sols"] = pd.DataFrame(SOL).transpose()
+            var_res["Qm_coupling"] = pd.DataFrame(Qm_coup).transpose()
+            var_res["Ljs"] = Ljs_s
+            var_res["Cjs"] = Cjs_s
+            var_res["Qs"] = Qs_s
+            var_res["freqs_hfss_GHz"] = freqs_s
+            var_res["hfss_variables"] = hfss_vars
+            var_res["modes"] = list(range(n_modes))
+            var_res["I_peak"] = pd.Series(I_peak)
+            var_res["V_peak"] = pd.Series(V_peak)
+            var_res["ansys_energies"] = energies_out
+            var_res["mesh"] = spec.get("mesh", mesh)
+            var_res["convergence"] = spec.get("convergence", convergence)
+            var_res["convergence_f_pass"] = spec.get("convergence_f_pass", convergence_f_pass)
+            results_all[var_key] = var_res
+
+        pinfo = Dict(
+            project_name=project_name,
+            design_name=design_name,
+            junctions=pinfo_junctions,
+            ports=Dict(),
+            mode_names=pinfo_mode_names,
+            options=Dict(method_calc_P_mj=method_name),
+        )
+        data = Dict(project_info=pinfo, results=results_all)
+
+        saved_path = None
+        if data_filename is not None:
+            saved_path = str(Path(data_filename))
+            Path(saved_path).parent.mkdir(parents=True, exist_ok=True)
+            with open(saved_path, "wb") as handle:
+                pickle.dump(dict(project_info=dict(pinfo), results=dict(results_all)), handle)
+
+        obj = cls.__new__(cls)
+        obj._populate_from_data(
+            data=data,
+            data_filename=saved_path,
+            variations=list(results_all.keys()),
+            do_print_info=do_print_info,
+            Res_hamil_filename=Res_hamil_filename,
+            in_memory=(saved_path is None),
+            renorm_pj=renorm_pj,
+        )
+        return obj
 
     @property
     def project_info(self):
