@@ -45,7 +45,7 @@ any time.
 
 This is the recommended workflow for:
 
-* Sweeping ``cos_trunc`` / ``fock_trunc`` without re-running simulations.
+* Sweeping ``cos_trunc`` / ``fock_trunc`` (including heterogeneous per-mode tuples such as ``fock_trunc=(20, 6, 4)`` via the matrix-free Simultaneous Hermite-DVR solver) without re-running simulations.
 * Sharing results with collaborators who do not have HFSS.
 * Running the quantum analysis on macOS or Linux.
 * Archiving simulation results for reproducibility.
