@@ -488,7 +488,11 @@ class QuantumAnalysis(object):
         return Convert.Ec_from_Cs(Cs, units_in="F", units_out="GHz")
 
     def analyze_all_variations(
-        self, variations: List[str] = None, analyze_previous: bool = False, **kwargs
+        self,
+        variations: List[str] = None,
+        analyze_previous: bool = False,
+        batch: bool = False,
+        **kwargs,
     ):
         """Run :meth:`analyze_variation` for every variation and save results.
 
@@ -500,10 +504,15 @@ class QuantumAnalysis(object):
         analyze_previous : bool, optional
             If ``False`` (default), skip variations whose results are already
             stored in ``self.results``.  Set to ``True`` to recompute everything.
-        **kwargs
+        batch : bool, optional
+            If ``True``, run all variations in a single batched accelerator
+            call (using ``solver="jax"`` by default or ``solver="cupy"`` if
+            specified) via :mod:`pyEPR.solvers` before storing each variation.
+            Default ``False``.
+        ``**kwargs``
             Forwarded directly to :meth:`analyze_variation` — e.g.
             ``cos_trunc``, ``fock_trunc``, ``modes``, ``junctions``,
-            ``use_full_cos``.
+            ``use_full_cos``, ``solver``.
 
         Returns
         -------
@@ -521,6 +530,116 @@ class QuantumAnalysis(object):
 
         if variations is None:
             variations = self.variations
+
+        if batch:
+            to_run = [
+                v for v in variations
+                if analyze_previous or (v not in self.results.keys())
+            ]
+            for v in variations:
+                if v not in to_run:
+                    result[v] = self.results[v]
+            if to_run:
+                solver_name = kwargs.get("solver", "jax")
+                if solver_name == "auto":
+                    solver_name = "jax"
+                fock_trunc = kwargs.get("fock_trunc")
+                cos_trunc = kwargs.get("cos_trunc")
+                use_full_cos = kwargs.get("use_full_cos", False)
+                modes = kwargs.get("modes")
+                junctions = kwargs.get("junctions")
+                print_result = kwargs.get("print_result", False)
+                junc_arg = (junctions,) if isinstance(junctions, int) else junctions
+
+                freqs_b, ljs_b, phi_b, pre_meta = [], [], [], []
+                for v in to_run:
+                    mode_sel = list(range(self.n_modes)) if modes is None else modes
+                    PJ, _, Om, EJ, PHI_zpf, PJ_cap, _ = self.get_epr_base_matrices(v)
+                    fv = self.freqs_hfss[v].values[mode_sel]
+                    ljv = self.Ljs[v].values
+                    if junc_arg is not None:
+                        ljv = ljv[junc_arg,]
+                        PJ = PJ[:, junc_arg]
+                        EJ = EJ[:, junc_arg][junc_arg, :]
+                        PHI_zpf = PHI_zpf[:, junc_arg]
+                        PJ_cap = PJ_cap[:, junc_arg]
+                    if modes is not None:
+                        PJ = PJ[mode_sel, :]
+                        Om = Om[mode_sel, :][:, mode_sel]
+                        PHI_zpf = PHI_zpf[mode_sel, :]
+                        PJ_cap = PJ_cap[mode_sel, :]
+                    chi_o1 = 0.25 * Om @ PJ @ inv(EJ) @ PJ.T @ Om * 1000.0
+                    f1s = np.diag(Om) - 0.5 * np.asarray(chi_o1.sum(1)).ravel() / 1000.0
+                    chi_o1 = divide_diagonal_by_2(chi_o1)
+                    freqs_b.append(fv)
+                    ljs_b.append(ljv.astype(float))
+                    phi_b.append(PHI_zpf)
+                    pre_meta.append((v, mode_sel, PJ, PHI_zpf, chi_o1, f1s))
+
+                run_nd = fock_trunc is not None and (
+                    cos_trunc is not None or use_full_cos
+                )
+                if run_nd:
+                    if solver_name == "jax":
+                        from .solvers.jax_solver import batch_epr_diagonalization
+
+                        f_nd_b, chi_nd_b = batch_epr_diagonalization(
+                            freqs_b,
+                            ljs_b,
+                            phi_b,
+                            cos_trunc=cos_trunc if cos_trunc is not None else 8,
+                            fock_trunc=fock_trunc,
+                            use_full_cos=use_full_cos,
+                        )
+                    elif solver_name == "cupy":
+                        from .solvers.cupy_solver import batch_cupy_epr_diagonalization
+
+                        f_nd_b, chi_nd_b = batch_cupy_epr_diagonalization(
+                            freqs_b,
+                            ljs_b,
+                            phi_b,
+                            cos_trunc=cos_trunc if cos_trunc is not None else 8,
+                            fock_trunc=fock_trunc,
+                            use_full_cos=use_full_cos,
+                        )
+                    else:
+                        raise ValueError(
+                            f"batch=True supports solver='jax' or 'cupy'; got {solver_name!r}."
+                        )
+                else:
+                    f_nd_b = [None] * len(to_run)
+                    chi_nd_b = [None] * len(to_run)
+
+                for idx_v, (v, mode_sel, PJ, PHI_zpf, chi_o1, f1s) in enumerate(pre_meta):
+                    res_v = OrderedDict()
+                    res_v["f_0"] = self.freqs_hfss[v][mode_sel] * 1e3
+                    res_v["f_1"] = pd.Series(f1s) * 1e3
+                    res_v["f_ND"] = pd.Series(f_nd_b[idx_v]) * 1e-6 if f_nd_b[idx_v] is not None else pd.Series(dtype="float64")
+                    res_v["chi_O1"] = pd.DataFrame(chi_o1)
+                    res_v["chi_ND"] = pd.DataFrame(chi_nd_b[idx_v])
+                    res_v["ZPF"] = PHI_zpf
+                    res_v["Pm_normed"] = PJ
+                    res_v["Pm_raw"] = self.PM[v]
+                    _temp = self._get_participation_normalized(
+                        v, _renorm_pj=self._renorm_pj, print_=print_result
+                    )
+                    res_v["_Pm_norm"] = _temp["Pm_norm"][mode_sel]
+                    res_v["_Pm_cap_norm"] = _temp["Pm_cap_norm"][mode_sel]
+                    res_v["hfss_variables"] = self._hfss_variables[v]
+                    res_v["Ljs"] = self.Ljs[v]
+                    res_v["Cjs"] = self.Cjs[v]
+                    res_v["Q_coupling"] = self.Qm_coupling[v]
+                    res_v["Qs"] = self.Qs[v][mode_sel] if hasattr(self.Qs[v], "__getitem__") else self.Qs[v]
+                    res_v["sol"] = self.sols[v]
+                    res_v["fock_trunc"] = fock_trunc
+                    res_v["cos_trunc"] = cos_trunc
+                    self.results[v] = res_v
+                    result[v] = res_v
+                    if print_result:
+                        self.print_variation(v)
+                        self.print_result(res_v)
+            self.results.save()
+            return result
 
         for variation in variations:
             if (not analyze_previous) and (variation in self.results.keys()):
@@ -724,7 +843,7 @@ class QuantumAnalysis(object):
             series.  Recommended for strongly anharmonic circuits such as
             **fluxonium**, where large zero-point phase fluctuations (φ_zpf ≳ 1)
             make the low-order expansion inaccurate.  Default ``False``.
-        solver : {"auto", "dvr", "qutip"}, optional
+        solver : {"auto", "dvr", "qutip", "jax", "cupy", "schrieffer_wolff"}, optional
             Eigensolver backend passed to
             :func:`~pyEPR.calcs.back_box_numeric.epr_numerical_diagonalization`.
             Default ``"auto"``.
