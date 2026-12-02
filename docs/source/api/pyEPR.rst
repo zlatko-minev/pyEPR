@@ -23,5 +23,6 @@ Submodules
    pyEPR.core
    pyEPR.core_distributed_analysis
    pyEPR.core_quantum_analysis
+   pyEPR.palace
    pyEPR.project_info
    pyEPR.reports
