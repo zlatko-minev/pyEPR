@@ -132,6 +132,7 @@ Contents
    examples_quick.rst
    without_hfss.rst
    pyaedt_backend.rst
+   solvers.rst
    tutorials.rst
    troubleshooting.rst
 

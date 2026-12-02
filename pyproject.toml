@@ -78,10 +78,22 @@ pyaedt = [
     "pyaedt>=0.9,<2.0",
     "pywin32; platform_system == 'Windows'",
 ]
+# Optional accelerated, multi-device, and differentiable EPR solvers (pyEPR.solvers).
+# Hardware-agnostic: CPU/CUDA/ROCm/TPU support follows the user's installed jax/cupy build.
+jax = [
+    "jax>=0.4.30",
+]
+cupy = [
+    "cupy-cuda13x; platform_system != 'Darwin'",
+]
+pt = [
+    "pymablock>=2.0",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not hfss'"
 markers = [
     "hfss: marks tests that require a live Ansys HFSS connection (skipped in CI)",
+    "gpu: marks tests that require a live CUDA/ROCm GPU accelerator",
 ]

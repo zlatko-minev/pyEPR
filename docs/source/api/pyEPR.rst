@@ -12,6 +12,7 @@ Subpackages
 .. toctree::
 
    pyEPR.calcs
+   pyEPR.solvers
    pyEPR.toolbox
 
 Submodules
