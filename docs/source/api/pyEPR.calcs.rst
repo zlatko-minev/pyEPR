@@ -15,5 +15,6 @@ Submodules
    pyEPR.calcs.basic
    pyEPR.calcs.constants
    pyEPR.calcs.convert
+   pyEPR.calcs.dvr_solver
    pyEPR.calcs.hamiltonian
    pyEPR.calcs.transmon

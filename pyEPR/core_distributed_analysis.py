@@ -827,9 +827,9 @@ class DistributedAnalysis(object):
             .imag()
             .integrate_line_tangent(name=junc_line_name)
         )
-        V = np.sign(v_calc_real.evaluate(lv=lv)) * np.sqrt(
-            v_calc_real.evaluate(lv=lv) ** 2 + v_calc_imag.evaluate(lv=lv) ** 2
-        )
+        v_real = v_calc_real.evaluate(lv=lv)
+        v_imag = v_calc_imag.evaluate(lv=lv)
+        V = np.sign(v_real) * np.sqrt(v_real**2 + v_imag**2)
 
         # Get frequency
         freq = (
@@ -1183,8 +1183,8 @@ class DistributedAnalysis(object):
             Pj,
             Sj,
             PCj,
-            pd.Series(I_peak),
-            pd.Series(V_peak),
+            pd.Series(I_peak_),
+            pd.Series(V_peak_),
             {
                 "U_J_inds": U_J_inds,
                 "U_J_caps": U_J_caps,
