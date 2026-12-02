@@ -4,6 +4,8 @@ Hamiltonian operations heavily draw on qutip package.
 This package must be installed for them to work.
 """
 
+import numpy as np
+
 try:
     import qutip
     from qutip import Qobj  # basis, tensor,
@@ -12,6 +14,12 @@ except (ImportError, ModuleNotFoundError):
     pass
 
 from ..toolbox.pythonic import fact
+
+
+def _cos_full_scalar_nl(phi):
+    """Vectorized exact cosine correction ``cos(phi) - 1 + phi**2 / 2``."""
+    arr = np.asarray(phi, dtype=np.float64)
+    return np.cos(arr) - 1.0 + 0.5 * (arr * arr)
 
 
 class MatrixOps(object):
@@ -29,7 +37,8 @@ class MatrixOps(object):
         qutip.Qobj
             cos(φ) as a matrix in Fock space.
         """
-        return 0.5 * ((1j * op_cos_arg).expm() + (-1j * op_cos_arg).expm())
+        exp_pos = (1j * op_cos_arg).expm()
+        return 0.5 * (exp_pos + exp_pos.dag())
 
     @staticmethod
     def cos_full_correction(op_cos_arg: Qobj):
@@ -120,10 +129,15 @@ class MatrixOps(object):
         """
         Create a Taylor series matrix approximation of the cosine, up to some order.
         """
-        return sum(
-            (-1) ** i * x ** (2 * i) / float(fact(2 * i))
-            for i in range(2, cos_trunc + 1)
-        )
+        if cos_trunc < 2:
+            return 0 * x
+        x2 = x * x
+        term = x2 * x2
+        acc = term / float(fact(4))
+        for i in range(3, cos_trunc + 1):
+            term = term * x2
+            acc = acc + ((-1) ** i) * term / float(fact(2 * i))
+        return acc
 
     @staticmethod
     def dot(ais, bis):
@@ -131,6 +145,17 @@ class MatrixOps(object):
         Dot product
         """
         return sum(ai * bi for ai, bi in zip(ais, bis))
+
+
+MatrixOps.cos_full_correction._epr_scalar_nl = _cos_full_scalar_nl
+MatrixOps.cos_full_correction._epr_potential_spec = {
+    "kind": "cos_full",
+    "V": np.cos,
+    "phi_min": 0.0,
+    "V0": 1.0,
+    "Vpp": -1.0,
+    "abs_Vpp": 1.0,
+}
 
 
 class HamOps(object):
