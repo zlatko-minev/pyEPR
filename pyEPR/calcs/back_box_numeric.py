@@ -217,6 +217,7 @@ def epr_numerical_diagonalization(
     solver="auto",
     assignment="hungarian",
     chi_prime=False,
+    **solver_kwargs,
 ):
     """Numerical diagonalization of the EPR Hamiltonian.
 
@@ -260,16 +261,21 @@ def epr_numerical_diagonalization(
         series.  Recommended for strongly anharmonic circuits such as
         **fluxonium**, where large zero-point phase fluctuations make the
         truncated expansion inaccurate.  Default ``False`` (truncated series).
-    solver : {"auto", "dvr", "qutip"}, optional
+    solver : {"auto", "dvr", "qutip", "dmrg"}, optional
         Eigensolver backend.  ``"auto"`` (default) uses the matrix-free
         Simultaneous Hermite-DVR solver when ``return_H=False``,
         ``use_1st_order=False``, and the potential supports DVR evaluation;
+        ``"dmrg"`` uses the Matrix Product Operator + Two-Site DMRG solver;
         otherwise falls back to ``"qutip"``.
     assignment : {"hungarian", "greedy"}, optional
         Eigenstate-to-Fock assignment algorithm.  Default ``"hungarian"``.
     chi_prime : bool, optional
         If ``True``, also return the 3-photon Kerr matrix ``chi_prime_ND``
         (MHz).  Default ``False``.
+    ``**solver_kwargs``
+        Optional keyword arguments forwarded to the selected solver (e.g.
+        ``chi_max``, ``n_sweeps``, ``backend``, ``phi_ext``, ``harmonics``
+        for ``solver="dmrg"``).
 
     Returns
     -------
@@ -348,8 +354,39 @@ def epr_numerical_diagonalization(
             assignment=assignment,
         )
 
+    if selected_solver == "dmrg":
+        if return_H:
+            raise ValueError("return_H=True requires solver='qutip' or solver='auto'.")
+        if use_1st_order:
+            raise ValueError("use_1st_order=True requires solver='qutip' or solver='auto'.")
+        from ..solvers.dmrg import dmrg_numerical_diagonalization  # pylint: disable=import-outside-toplevel
+
+        extra_kw = dict(solver_kwargs)
+        if non_linear_potential is not None and non_linear_potential is not cos_full_correction:
+            if hasattr(non_linear_potential, "_epr_analytic_harmonics"):
+                p0, h0, _sc, _v0, _vpp0 = non_linear_potential._epr_analytic_harmonics
+                extra_kw.setdefault("phi_ext", p0)
+                extra_kw.setdefault("harmonics", h0)
+            else:
+                raise ValueError(
+                    "solver='dmrg' supports standard cosine potentials (use_full_cos=True/False) "
+                    "and cosine harmonics via harmonics_nl_potential / phi_ext / harmonics."
+                )
+
+        return dmrg_numerical_diagonalization(
+            freqs,
+            Ljs.astype(float),
+            ϕzpf,
+            cos_trunc=cos_trunc if cos_trunc is not None else 8,
+            fock_trunc=fock_trunc,
+            use_full_cos=use_full_cos,
+            chi_prime=chi_prime,
+            assignment=assignment,
+            **extra_kw,
+        )
+
     if selected_solver != "qutip":
-        raise ValueError(f"Unknown solver {solver!r}; expected 'auto', 'dvr', or 'qutip'.")
+        raise ValueError(f"Unknown solver {solver!r}; expected 'auto', 'dvr', 'qutip', or 'dmrg'.")
 
     Hs = black_box_hamiltonian(
         freqs * 1e9,
