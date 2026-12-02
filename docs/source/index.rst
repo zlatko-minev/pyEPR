@@ -132,6 +132,7 @@ Contents
    examples_quick.rst
    without_hfss.rst
    pyaedt_backend.rst
+   tensor_network.rst
    tutorials.rst
    troubleshooting.rst
 
