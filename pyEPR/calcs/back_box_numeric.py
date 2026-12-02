@@ -260,11 +260,12 @@ def epr_numerical_diagonalization(
         series.  Recommended for strongly anharmonic circuits such as
         **fluxonium**, where large zero-point phase fluctuations make the
         truncated expansion inaccurate.  Default ``False`` (truncated series).
-    solver : {"auto", "dvr", "qutip"}, optional
+    solver : {"auto", "dvr", "qutip", "jax", "cupy", "schrieffer_wolff"}, optional
         Eigensolver backend.  ``"auto"`` (default) uses the matrix-free
         Simultaneous Hermite-DVR solver when ``return_H=False``,
         ``use_1st_order=False``, and the potential supports DVR evaluation;
-        otherwise falls back to ``"qutip"``.
+        otherwise falls back to ``"qutip"``.  ``"jax"``, ``"cupy"``, and
+        ``"schrieffer_wolff"`` dispatch to :mod:`pyEPR.solvers`.
     assignment : {"hungarian", "greedy"}, optional
         Eigenstate-to-Fock assignment algorithm.  Default ``"hungarian"``.
     chi_prime : bool, optional
@@ -348,8 +349,31 @@ def epr_numerical_diagonalization(
             assignment=assignment,
         )
 
+    if selected_solver in ("jax", "cupy", "schrieffer_wolff"):
+        if return_H:
+            raise ValueError("return_H=True requires solver='qutip'.")
+        if use_1st_order:
+            raise ValueError("use_1st_order=True requires solver='qutip'.")
+        from ..solvers import solve_epr
+
+        return solve_epr(
+            freqs,
+            Ljs.astype(float),
+            ϕzpf,
+            solver=selected_solver,
+            cos_trunc=cos_trunc if cos_trunc is not None else 8,
+            fock_trunc=fock_trunc,
+            use_full_cos=use_full_cos,
+            non_linear_potential=non_linear_potential,
+            chi_prime=chi_prime,
+            assignment=assignment,
+        )
+
     if selected_solver != "qutip":
-        raise ValueError(f"Unknown solver {solver!r}; expected 'auto', 'dvr', or 'qutip'.")
+        raise ValueError(
+            f"Unknown solver {solver!r}; expected 'auto', 'dvr', 'qutip', "
+            "'jax', 'cupy', or 'schrieffer_wolff'."
+        )
 
     Hs = black_box_hamiltonian(
         freqs * 1e9,
