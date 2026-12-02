@@ -3,9 +3,9 @@
 Tutorial Notebooks
 ==================
 
-Seven Jupyter notebook tutorials covering the full pyEPR workflow.
+Eight Jupyter notebook tutorials covering the full pyEPR workflow.
 Tutorials 1, 2, 4, and 7 require a live Ansys HFSS session.
-Tutorials 3, 5, and 6 run entirely with ``pip install pyEPR-quantum`` — no Ansys licence needed.
+Tutorials 3, 5, 6, and 8 run without an Ansys licence.
 
 .. grid:: 1
    :gutter: 3
@@ -66,6 +66,14 @@ Tutorials 3, 5, and 6 run entirely with ``pip install pyEPR-quantum`` — no Ans
 
       Run the same EPR extraction through Ansys's official PyAEDT API entirely over gRPC — no COM. Attaches to a running AEDT session, feeds pyEPR's own diagonalizer, and matches the COM path digit-for-digit.
 
+   .. grid-item-card:: Tutorial 8 — License-free EPR with AWS Palace
+      :link: _tutorial_notebooks/Tutorial 8. License-free EPR with AWS Palace.html
+      :link-type: url
+
+      :bdg-success:`No HFSS required`
+
+      Parse AWS Palace open-source FEM eigenmode outputs (``eig.csv``, ``port-EPR.csv``, ``port-V.csv``, ``port-I.csv``, ``port-Q.csv``, ``domain-E.csv``), extract gauge-fixed multi-junction signs, inspect AMR convergence, and hand off directly to ``QuantumAnalysis``.
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -77,3 +85,4 @@ Tutorials 3, 5, and 6 run entirely with ``pip install pyEPR-quantum`` — no Ans
    _tutorial_notebooks/Tutorial 5. Generic junction potential and fluxonium EPR
    _tutorial_notebooks/Tutorial 6. EPR without HFSS — purely numerical workflow
    _tutorial_notebooks/Tutorial 7. EPR through PyAEDT (gRPC) — no COM
+   _tutorial_notebooks/Tutorial 8. License-free EPR with AWS Palace
