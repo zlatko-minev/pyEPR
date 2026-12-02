@@ -118,8 +118,8 @@ def test_from_arrays_matches_palace_fixture_and_saves_when_requested(tmp_path):
     )
     (out_dir / "domain-E.csv").write_text(
         "m, E_elec (J), E_mag (J), E_cap (J), E_ind (J)\n"
-        "1, 1.0, 0.0080859018274, 1.0, 1.0\n"
-        "2, 1.0, 0.9985163017023, 1.0, 1.0\n",
+        "1, 1.0, 0.0080859018274, 0.0, 0.9919140981726\n"
+        "2, 1.0, 0.9985163017023, 0.0, 0.0014836982977\n",
         encoding="utf-8",
     )
 

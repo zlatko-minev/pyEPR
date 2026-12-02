@@ -93,17 +93,21 @@ def _write_palace_transmon_fixture(base_dir: Path, config_path: Path, negative_e
         " 2.00e+00, +1.120653192438e+05, +2.500000000000e-05, +8.000000000000e+08, +3.500000000000e-09\n",
         encoding="utf-8",
     )
-    # Match E_port_ind / E_ind = p[3] consistently
-    e_j1 = 0.5 * Lj * (abs(i1) ** 2)
-    e_ind1 = e_j1 / 9.919140981726e-01
-    e_mag1 = e_ind1 - e_j1
-    e_j2 = 0.5 * Lj * (abs(i2) ** 2)
-    e_ind2 = e_j2 / 1.483698297746e-03
-    e_mag2 = e_ind2 - e_j2
+    # Match Palace v0.20.0 domain-E.csv convention:
+    # E_ind = 1/4 L |I|^2 (lumped), E_cap = 1/4 C |V|^2 (lumped),
+    # U_tot = E_elec + E_cap = E_mag + E_ind, and p[3] = E_ind / (E_mag + E_ind).
+    e_j1 = 0.25 * Lj * (abs(i1) ** 2)
+    u_tot1 = e_j1 / 9.919140981726e-01
+    e_mag1 = u_tot1 - e_j1
+    e_cap1 = 0.25 * 2e-15 * (11.42184 ** 2)
+    e_j2 = 0.25 * Lj * (abs(i2) ** 2)
+    u_tot2 = e_j2 / 1.483698297746e-03
+    e_mag2 = u_tot2 - e_j2
+    e_cap2 = 0.25 * 2e-15 * (0.412 ** 2)
     (base_dir / "domain-E.csv").write_text(
         "       m,             E_elec (J),              E_mag (J),              E_cap (J),              E_ind (J),           p_elec[1]\n"
-        f" 1.00e+00, {e_ind1 - 0.5*2e-15*(11.42184**2):+.12e}, {e_mag1:+.12e}, {e_ind1:+.12e}, {e_ind1:+.12e}, +9.100000000000e-01\n"
-        f" 2.00e+00, {e_ind2 - 0.5*2e-15*(0.412**2):+.12e}, {e_mag2:+.12e}, {e_ind2:+.12e}, {e_ind2:+.12e}, +8.800000000000e-01\n",
+        f" 1.00e+00, {u_tot1 - e_cap1:+.12e}, {e_mag1:+.12e}, {e_cap1:+.12e}, {e_j1:+.12e}, +9.100000000000e-01\n"
+        f" 2.00e+00, {u_tot2 - e_cap2:+.12e}, {e_mag2:+.12e}, {e_cap2:+.12e}, {e_j2:+.12e}, +8.800000000000e-01\n",
         encoding="utf-8",
     )
     (base_dir / "surface-Q.csv").write_text(
@@ -213,8 +217,8 @@ def test_two_junction_phasor_signs_and_gauge_invariance(tmp_path):
         )
         (out_dir / "domain-E.csv").write_text(
             "m, E_elec (J), E_mag (J), E_cap (J), E_ind (J)\n"
-            "1, 1.0, 0.10, 1.0, 1.0\n"
-            "2, 1.0, 0.91, 1.0, 1.0\n",
+            "1, 1.0, 0.10, 0.0, 0.90\n"
+            "2, 1.0, 0.91, 0.0, 0.09\n",
             encoding="utf-8",
         )
         return out_dir
@@ -246,21 +250,21 @@ def test_two_junction_phasor_signs_and_gauge_invariance(tmp_path):
 
 
 def test_inferred_epr_without_port_epr_csv(tmp_path):
-    """When port-EPR.csv is omitted, compute p_mj = 0.5*Lj*|I|^2 / E_ind cleanly."""
+    """When port-EPR.csv is omitted, compute p_mj = (1/4*Lj*|I|^2)/(E_mag+E_ind)."""
     out_dir = tmp_path / "no_epr_csv"
     out_dir.mkdir()
     Lj = 12e-9
     f_ghz = 5.0
     i_peak = 1.0e-6
-    e_j = 0.5 * Lj * (i_peak ** 2)
-    e_ind = e_j / 0.80
+    e_j = 0.25 * Lj * (i_peak ** 2)
+    u_tot = e_j / 0.80
 
     (out_dir / "eig.csv").write_text(f"m, Re{{f}} (GHz), Q\n1, {f_ghz}, 1e5\n", encoding="utf-8")
     (out_dir / "port-I.csv").write_text(
         f"m, Re{{I[1]}} (A), Im{{I[1]}} (A)\n1, {i_peak}, 0.0\n", encoding="utf-8"
     )
     (out_dir / "domain-E.csv").write_text(
-        f"m, E_elec (J), E_mag (J), E_cap (J), E_ind (J)\n1, {e_ind}, {0.2*e_ind}, {e_ind}, {e_ind}\n",
+        f"m, E_elec (J), E_mag (J), E_cap (J), E_ind (J)\n1, {u_tot}, {0.2*u_tot}, 0.0, {e_j}\n",
         encoding="utf-8",
     )
 

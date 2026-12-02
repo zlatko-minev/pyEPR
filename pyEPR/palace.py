@@ -461,10 +461,28 @@ def _parse_single_palace_csv_dir(
     has_v_any = False
     has_i_any = False
 
-    e_ind_tot = domain_energies.get("E_ind")
-    e_cap_tot = domain_energies.get("E_cap")
-    if e_cap_tot is None:
-        e_cap_tot = domain_energies.get("E_elec")
+    # AWS Palace domain-E.csv reports volumetric field energies (E_elec, E_mag)
+    # separately from lumped element energies (E_cap = sum 1/4 C |V|^2,
+    # E_ind = sum 1/4 L |I|^2), with total stored energy equipartition
+    # U = E_elec + E_cap = E_mag + E_ind.
+    e_elec_arr = domain_energies.get("E_elec")
+    e_mag_arr = domain_energies.get("E_mag")
+    e_cap_lump = domain_energies.get("E_cap")
+    e_ind_lump = domain_energies.get("E_ind")
+
+    if e_mag_arr is not None and e_ind_lump is not None:
+        e_ind_tot = e_mag_arr + e_ind_lump
+    elif e_ind_lump is not None:
+        e_ind_tot = e_ind_lump
+    else:
+        e_ind_tot = e_mag_arr
+
+    if e_elec_arr is not None and e_cap_lump is not None:
+        e_cap_tot = e_elec_arr + e_cap_lump
+    elif e_cap_lump is not None:
+        e_cap_tot = e_cap_lump
+    else:
+        e_cap_tot = e_elec_arr
 
     for j, (jname, spec) in enumerate(junc_specs.items()):
         pidx = int(spec["port_index"])
@@ -485,13 +503,16 @@ def _parse_single_palace_csv_dir(
         if pidx in epr_ports:
             p_raw[:, j] = epr_ports[pidx]
         elif e_ind_tot is not None and np.any(e_ind_tot > 0.0):
-            if np.any(np.abs(i_mat[:, j]) > 0.0):
-                p_raw[:, j] = (0.5 * lj_h * (np.abs(i_mat[:, j]) ** 2)) / e_ind_tot
-            elif np.any(np.abs(v_mat[:, j]) > 0.0):
+            # Palace stores peak phasors (V, I) and time-averaged energies (1/4 factor).
+            # Prefer port voltage V when present: on parallel L||C junctions, V yields
+            # exact inductive branch energy 1/4*|V|^2/(omega^2*L), whereas port-I is I_L+I_C.
+            if np.any(np.abs(v_mat[:, j]) > 0.0):
                 omega = 2.0 * np.pi * freqs_ghz * 1e9
                 p_raw[:, j] = (
-                    0.5 * (np.abs(v_mat[:, j]) ** 2) / ((omega ** 2) * lj_h)
+                    0.25 * (np.abs(v_mat[:, j]) ** 2) / ((omega ** 2) * lj_h)
                 ) / e_ind_tot
+            elif np.any(np.abs(i_mat[:, j]) > 0.0):
+                p_raw[:, j] = (0.25 * lj_h * (np.abs(i_mat[:, j]) ** 2)) / e_ind_tot
         else:
             raise KeyError(
                 f"Junction {jname!r} port {pidx} not found in 'port-EPR.csv' and "
@@ -501,11 +522,11 @@ def _parse_single_palace_csv_dir(
         if cj_f > 0.0 and e_cap_tot is not None and np.any(e_cap_tot > 0.0):
             v_sq = np.abs(v_mat[:, j]) ** 2
             if not np.any(v_sq > 0.0) and pidx in epr_ports:
-                # 0.5*C*V^2 = omega^2 * L * C * (0.5*L*I^2)
+                # 1/4*C*V^2 = omega^2 * L * C * (1/4*L*I^2)
                 omega = 2.0 * np.pi * freqs_ghz * 1e9
                 p_cap[:, j] = np.abs(p_raw[:, j]) * (omega ** 2) * lj_h * cj_f
             else:
-                p_cap[:, j] = (0.5 * cj_f * v_sq) / e_cap_tot
+                p_cap[:, j] = (0.25 * cj_f * v_sq) / e_cap_tot
 
     signs, v_signed, i_signed = _extract_junction_signs_and_phasors(
         v_mat, i_mat, p_raw, has_v=has_v_any, has_i=has_i_any
@@ -879,8 +900,10 @@ class PalaceDistributedAnalysis:
 
                 u_e = float(dom_e["E_elec"][m]) if "E_elec" in dom_e else float(max(1.0 - np.sum(parsed["Pm_cap"][m]), 0.0))
                 u_h = float(dom_e["E_mag"][m]) if "E_mag" in dom_e else float(max(1.0 - np.sum(parsed["Pm"][m]), 0.0))
-                u_tot_cap = float(dom_e["E_cap"][m]) if "E_cap" in dom_e else 1.0
-                u_tot_ind = float(dom_e["E_ind"][m]) if "E_ind" in dom_e else 1.0
+                e_cap_m = float(dom_e["E_cap"][m]) if "E_cap" in dom_e else 0.0
+                e_ind_m = float(dom_e["E_ind"][m]) if "E_ind" in dom_e else 0.0
+                u_tot_cap = (u_e + e_cap_m) if ("E_elec" in dom_e or "E_cap" in dom_e) else 1.0
+                u_tot_ind = (u_h + e_ind_m) if ("E_mag" in dom_e or "E_ind" in dom_e) else 1.0
 
                 ansys_energies[idx_out] = {
                     "U_E": u_e,
