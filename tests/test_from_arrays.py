@@ -191,3 +191,15 @@ def test_from_arrays_validation_errors():
         epr.QuantumAnalysis.from_arrays([5.0], [0.0], [[1.0]])
     with pytest.raises(ValueError, match="p_signed must have finite shape"):
         epr.QuantumAnalysis.from_arrays([5.0, 6.0], [10e-9], [[1.0]])
+
+
+def test_ansys_release_without_com(monkeypatch):
+    """COMWrapper.release and ansys.release must not raise NameError without pywin32."""
+    from pyEPR import ansys
+
+    monkeypatch.setattr(ansys, "CDispatch", None)
+    monkeypatch.setattr(ansys, "pythoncom", None)
+    wrapper = ansys.COMWrapper()
+    wrapper.dummy = "value"
+    wrapper.release()
+    ansys.release()
