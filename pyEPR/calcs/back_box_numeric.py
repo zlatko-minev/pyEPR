@@ -13,11 +13,18 @@ Revisions and updates by Zlatko Minev & Lysander Christakis
 from __future__ import print_function
 
 from functools import reduce
+import math
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from .constants import Planck as h
 from .constants import fluxQ, hbar
+from .dvr_solver import (
+    dvr_numerical_diagonalization,
+    normalize_fock_trunc,
+    supports_dvr_potential,
+)
 from .hamiltonian import MatrixOps
 
 try:
@@ -168,6 +175,27 @@ def make_nonlinear_potential(V, phi_min=0.0, _eps=1e-5):
         I = qutip.qeye(phi_op.dims[0])
         return (V_op - V0 * I - (Vpp / 2.0) * phi_op ** 2) / abs_Vpp
 
+    def _scalar_nl(phi_arr):
+        arr = np.asarray(phi_arr, dtype=np.float64)
+        try:
+            v_vals = V(phi_min + arr)
+            v_arr = np.asarray(v_vals, dtype=np.float64)
+            if v_arr.shape != arr.shape:
+                raise TypeError("Shape mismatch on vectorized evaluation")
+        except Exception:
+            v_arr = np.vectorize(lambda val: float(V(phi_min + val)), otypes=[np.float64])(arr)
+        return (v_arr - V0 - 0.5 * Vpp * (arr * arr)) / abs_Vpp
+
+    nl._epr_scalar_nl = _scalar_nl
+    nl._epr_potential_spec = {
+        "kind": "custom_scalar",
+        "V": V,
+        "phi_min": float(phi_min),
+        "V0": float(V0),
+        "Vpp": float(Vpp),
+        "abs_Vpp": float(abs_Vpp),
+    }
+
     return nl
 
 
@@ -186,6 +214,9 @@ def epr_numerical_diagonalization(
     return_H=False,
     non_linear_potential=None,
     use_full_cos=False,
+    solver="auto",
+    assignment="hungarian",
+    chi_prime=False,
 ):
     """Numerical diagonalization of the EPR Hamiltonian.
 
@@ -200,17 +231,19 @@ def epr_numerical_diagonalization(
     cos_trunc : int, optional
         Order of the Taylor-series truncation of cos(φ).  Only used when
         ``use_full_cos=False`` (default 8).  Ignored when ``use_full_cos=True``.
-    fock_trunc : int, optional
-        Fock-space truncation (number of levels per mode).  Default 9.
+    fock_trunc : int or sequence of int, optional
+        Fock-space truncation (uniform integer or per-mode sequence of length
+        ``M``).  Default ``9``.
     use_1st_order : bool, optional
         Use first-order perturbation theory instead of full diagonalization.
         Default ``False``.
     return_H : bool, optional
         If ``True``, also return the Hamiltonian Qobj.  Default ``False``.
-    non_linear_potential : callable, optional
-        Custom nonlinear potential function.  Must accept a qutip Qobj φ (the
-        reduced phase-fluctuation operator) and return a qutip Qobj equal to the
-        **correction beyond the quadratic** of the junction potential:
+    non_linear_potential : callable or sequence of callable, optional
+        Custom nonlinear potential function (or per-junction sequence).  Must
+        accept a qutip Qobj φ (the reduced phase-fluctuation operator) and
+        return a qutip Qobj equal to the **correction beyond the quadratic**
+        of the junction potential:
 
         .. math::
 
@@ -227,14 +260,26 @@ def epr_numerical_diagonalization(
         series.  Recommended for strongly anharmonic circuits such as
         **fluxonium**, where large zero-point phase fluctuations make the
         truncated expansion inaccurate.  Default ``False`` (truncated series).
+    solver : {"auto", "dvr", "qutip"}, optional
+        Eigensolver backend.  ``"auto"`` (default) uses the matrix-free
+        Simultaneous Hermite-DVR solver when ``return_H=False``,
+        ``use_1st_order=False``, and the potential supports DVR evaluation;
+        otherwise falls back to ``"qutip"``.
+    assignment : {"hungarian", "greedy"}, optional
+        Eigenstate-to-Fock assignment algorithm.  Default ``"hungarian"``.
+    chi_prime : bool, optional
+        If ``True``, also return the 3-photon Kerr matrix ``chi_prime_ND``
+        (MHz).  Default ``False``.
 
     Returns
     -------
     f_ND : numpy.ndarray
-        Dressed mode frequencies in **GHz**.
+        Dressed mode frequencies in **Hz**.
     χ_ND : numpy.ndarray
         Cross-Kerr / anharmonicity matrix in **MHz** (positive = red shift).
-    Hs : qutip.Qobj
+    χ_prime_ND : numpy.ndarray, optional
+        Higher-order Kerr matrix in **MHz** — only returned when ``chi_prime=True``.
+    Hs : qutip.Qobj, optional
         Full Hamiltonian Qobj — only returned when ``return_H=True``.
 
     Notes
@@ -275,18 +320,62 @@ def epr_numerical_diagonalization(
     if non_linear_potential is None and use_full_cos:
         non_linear_potential = cos_full_correction
 
+    selected_solver = solver
+    if selected_solver == "auto":
+        if (
+            not return_H
+            and not use_1st_order
+            and supports_dvr_potential(non_linear_potential)
+        ):
+            selected_solver = "dvr"
+        else:
+            selected_solver = "qutip"
+
+    if selected_solver == "dvr":
+        if return_H:
+            raise ValueError("return_H=True requires solver='qutip' or solver='auto'.")
+        if use_1st_order:
+            raise ValueError("use_1st_order=True requires solver='qutip' or solver='auto'.")
+        return dvr_numerical_diagonalization(
+            freqs,
+            Ljs.astype(float),
+            ϕzpf,
+            cos_trunc=cos_trunc if cos_trunc is not None else 8,
+            fock_trunc=fock_trunc,
+            use_full_cos=use_full_cos,
+            non_linear_potential=non_linear_potential,
+            chi_prime=chi_prime,
+            assignment=assignment,
+        )
+
+    if selected_solver != "qutip":
+        raise ValueError(f"Unknown solver {solver!r}; expected 'auto', 'dvr', or 'qutip'.")
+
     Hs = black_box_hamiltonian(
         freqs * 1e9,
         Ljs.astype(float),
         fluxQ * ϕzpf,
-        cos_trunc,
+        cos_trunc if cos_trunc is not None else 8,
         fock_trunc,
         individual=use_1st_order,
         non_linear_potential=non_linear_potential,
     )
-    f_ND, χ_ND, _, _ = make_dispersive(
-        Hs, fock_trunc, ϕzpf, freqs, use_1st_order=use_1st_order
+    disp = make_dispersive(
+        Hs,
+        fock_trunc,
+        ϕzpf,
+        freqs,
+        chi_prime=chi_prime,
+        use_1st_order=use_1st_order,
+        assignment=assignment,
     )
+    if chi_prime:
+        f_ND, χ_ND, χp_ND, _, _ = disp
+        χ_ND = -1 * χ_ND * 1e-6
+        χp_ND = -1 * χp_ND * 1e-6
+        return (f_ND, χ_ND, χp_ND, Hs) if return_H else (f_ND, χ_ND, χp_ND)
+
+    f_ND, χ_ND, _, _ = disp
     χ_ND = (
         -1 * χ_ND * 1e-6
     )  # convert to MHz, and flip sign so that down shift is positive
@@ -366,27 +455,39 @@ def black_box_hamiltonian(
     assert fs.shape == (n_modes,), "incorrect number of mode frequencies"
     assert ejs.shape == (njuncs,), "incorrect number of qubit frequencies"
 
+    dims = normalize_fock_trunc(fock_trunc, n_modes, min_levels=2)
+
     def tensor_out(op, loc):
         "Make operator <op> tensored with identities at locations other than <loc>"
-        op_list = [qutip.qeye(fock_trunc) for i in range(n_modes)]
+        op_list = [qutip.qeye(dims[i]) for i in range(n_modes)]
         op_list[loc] = op
         return reduce(qutip.tensor, op_list)
 
-    a = qutip.destroy(fock_trunc)
-    ad = a.dag()
-    n = qutip.num(fock_trunc)
-    mode_fields = [tensor_out(a + ad, i) for i in range(n_modes)]
-    mode_ns = [tensor_out(n, i) for i in range(n_modes)]
+    mode_fields = [
+        tensor_out(qutip.destroy(dims[i]) + qutip.create(dims[i]), i)
+        for i in range(n_modes)
+    ]
+    mode_ns = [tensor_out(qutip.num(dims[i]), i) for i in range(n_modes)]
 
     def cos(x):
         return cos_approx(x, cos_trunc=cos_trunc)
 
     if non_linear_potential is None:
-        non_linear_potential = cos
+        nl_list = [cos] * njuncs
+    elif isinstance(non_linear_potential, (list, tuple)):
+        if len(non_linear_potential) != njuncs:
+            raise ValueError(
+                f"Expected {njuncs} per-junction potentials, got {len(non_linear_potential)}."
+            )
+        nl_list = list(non_linear_potential)
+    else:
+        nl_list = [non_linear_potential] * njuncs
 
     linear_part = dot(fs, mode_ns)
     cos_interiors = [dot(fzpf_row / fluxQ, mode_fields) for fzpf_row in fzpfs]
-    nonlinear_part = dot(-fjs, map(non_linear_potential, cos_interiors))
+    nonlinear_part = dot(
+        -fjs, (nl_fn(phi_j) for nl_fn, phi_j in zip(nl_list, cos_interiors))
+    )
     if individual:
         return linear_part, nonlinear_part
     else:
@@ -397,7 +498,13 @@ bbq_hmt = black_box_hamiltonian
 
 
 def make_dispersive(
-    H, fock_trunc, fzpfs=None, f0s=None, chi_prime=False, use_1st_order=False
+    H,
+    fock_trunc,
+    fzpfs=None,
+    f0s=None,
+    chi_prime=False,
+    use_1st_order=False,
+    assignment="hungarian",
 ):
     r"""
     Input: Hamiltonian Matrix.
@@ -429,13 +536,24 @@ def make_dispersive(
     _logger.info("Diagonalization complete")
     evals -= evals[0]
 
-    N = int(np.log(H.shape[0]) / np.log(fock_trunc))  # number of modes
-    assert H.shape[0] == fock_trunc**N
+    if isinstance(fock_trunc, (tuple, list, np.ndarray)):
+        dims = tuple(int(d) for d in fock_trunc)
+        N = len(dims)
+        assert H.shape[0] == math.prod(dims)
+    elif len(H.dims[0]) >= 1 and math.prod(H.dims[0]) == H.shape[0] and (
+        len(H.dims[0]) > 1 or H.dims[0][0] == int(fock_trunc)
+    ):
+        dims = tuple(int(d) for d in H.dims[0])
+        N = len(dims)
+    else:
+        N = int(round(math.log(H.shape[0], int(fock_trunc))))  # number of modes
+        dims = (int(fock_trunc),) * N
+        assert H.shape[0] == int(fock_trunc) ** N
 
     def fock_state_on(d):
         """d={mode number: # of photons}"""
         return qutip.tensor(
-            *[qutip.basis(fock_trunc, d.get(i, 0)) for i in range(N)]
+            *[qutip.basis(dims[i], d.get(i, 0)) for i in range(N)]
         )  # give me the value d[i]  or 0 if d[i] does not exist
 
     if use_1st_order:
@@ -502,12 +620,60 @@ def make_dispersive(
             return evals[index], evecs[index]
 
     else:
+        evecs_mat = np.column_stack([ev.full()[:, 0] for ev in evecs])
+        req_specs = [{}]  # vacuum |0...0>
+        idx_1_pos = {}
+        for i in range(N):
+            idx_1_pos[i] = len(req_specs)
+            req_specs.append({i: 1})
+        idx_2_pos = {}
+        idx_3_pos = {}
+        pairs = [(i, j) for i in range(N) for j in range(i, N)]
+        for i, j in pairs:
+            d2 = {i: 1}
+            d2[j] = d2.get(j, 0) + 1
+            idx_2_pos[(i, j)] = len(req_specs)
+            req_specs.append(d2)
+            if chi_prime:
+                d3 = dict(d2)
+                d3[j] = d3.get(j, 0) + 1
+                idx_3_pos[(i, j)] = len(req_specs)
+                req_specs.append(d3)
 
-        def closest_state_to(s):
-            def distance(s2):
-                return np.abs((s.dag() * s2[1]))
+        bare_vecs = np.vstack([fock_state_on(d).full()[:, 0] for d in req_specs])
+        overlaps_sq = np.abs(bare_vecs @ evecs_mat) ** 2
 
-            return max(zip(evals, evecs), key=distance)
+        if assignment == "hungarian":
+            row_ind, col_ind = linear_sum_assignment(-overlaps_sq)
+            assigned_col = {int(r): int(c) for r, c in zip(row_ind, col_ind)}
+        elif assignment == "greedy":
+            assigned_col = {r: int(np.argmax(overlaps_sq[r])) for r in range(len(req_specs))}
+        else:
+            raise ValueError(f"Unknown assignment method {assignment!r}; use 'hungarian' or 'greedy'.")
+
+        f1s = [evals[assigned_col[idx_1_pos[i]]] for i in range(N)]
+        chis = [[0] * N for _ in range(N)]
+        chips = [[0] * N for _ in range(N)]
+        for i, j in pairs:
+            ev = evals[assigned_col[idx_2_pos[(i, j)]]]
+            chi = ev - (f1s[i] + f1s[j])
+            chis[i][j] = chi
+            chis[j][i] = chi
+            if chi_prime:
+                ev3 = evals[assigned_col[idx_3_pos[(i, j)]]]
+                chip = ev3 - (f1s[i] + 2 * f1s[j]) - 2 * chis[i][j]
+                chips[i][j] = chip
+                chips[j][i] = chip
+
+        if chi_prime:
+            return (
+                np.array(f1s),
+                np.array(chis),
+                np.array(chips),
+                np.array(fzpfs),
+                np.array(f0s),
+            )
+        return np.array(f1s), np.array(chis), np.array(fzpfs), np.array(f0s)
 
     f1s = [closest_state_to(fock_state_on({i: 1}))[0] for i in range(N)]
     chis = [[0] * N for _ in range(N)]
@@ -545,66 +711,51 @@ def make_dispersive(
 
 
 def black_box_hamiltonian_nq(
-    freqs, zmat, ljs, cos_trunc=6, fock_trunc=8, show_fit=False
+    freqs, zmat, ljs, cos_trunc=6, fock_trunc=8, show_fit=False, method="aaa"
 ):
+    """Multi-port black-box quantization from a frequency-dependent ``Z(f)`` matrix.
+
+    Delegates to :func:`~pyEPR.calcs.immittance.immittance_quantization` and
+    returns ``(f1s_hz, chis_hz, fzpfs_wb, f0s_hz)`` matching
+    :func:`make_dispersive`.
+
+    Parameters
+    ----------
+    freqs : array-like
+        Frequency grid in Hz (or GHz when ``max(freqs) < 1e6``).
+    zmat : array-like
+        Complex impedance matrices of shape ``(N_f, J, J)``.
+    ljs : array-like
+        Linearized junction inductances in Henries, length ``J``.
+    cos_trunc : int, optional
+        Cosine Taylor truncation order.  Default ``6``.
+    fock_trunc : int or sequence of int, optional
+        Fock space truncation.  Default ``8``.
+    show_fit : bool, optional
+        Plot susceptance zero crossings.  Default ``False``.
+    method : {"aaa", "poly"}, optional
+        Immittance model used to locate eigen-zeros and Foster slopes.  Default ``"aaa"``.
+
+    Returns
+    -------
+    tuple
+        ``(f1s_hz, chis_hz, fzpfs_wb, f0s_hz)``.
     """
-    N-Qubit version of bbq, based on the full Z-matrix
-    Currently reproduces 1-qubit data, untested on n-qubit data
-    Assume: Solve the model without loss in HFSS.
-    """
-    nf = len(freqs)
-    nj = len(ljs)
-    assert zmat.shape == (nf, nj, nj)
+    from .immittance import immittance_quantization  # pylint: disable=import-outside-toplevel
 
-    imY = (1 / zmat[:, 0, 0]).imag
-    # zeros where the sign changes from negative to positive
-
-    (zeros,) = np.where((imY[:-1] <= 0) & (imY[1:] > 0))
-    nz = len(zeros)
-
-    imYs = np.array([1 / zmat[:, i, i] for i in range(nj)]).imag
-    f0s = np.zeros(nz)
-    slopes = np.zeros((nj, nz))
-    import matplotlib.pyplot as plt
-
-    # Fit a second order polynomial in the region around the zero
-    # Extract the exact location of the zero and the associated slope
-    # If you need better than second order fit, you're not sampling finely enough
-    for i, z in enumerate(zeros):
-        f0_guess = (freqs[z + 1] + freqs[z]) / 2
-        zero_polys = np.polyfit(
-            freqs[z - 1 : z + 3] - f0_guess, imYs[:, z - 1 : z + 3].transpose(), 2
-        )
-        zero_polys = zero_polys.transpose()
-        f0s[i] = f0 = min(np.roots(zero_polys[0]), key=lambda r: abs(r)) + f0_guess
-        for j, p in enumerate(zero_polys):
-            slopes[j, i] = np.polyval(np.polyder(p), f0 - f0_guess)
-        if show_fit:
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess,
-                imYs[:, z - 1 : z + 3].transpose(),
-                lw=1,
-                ls="--",
-                marker="o",
-                label=str(f0),
-            )
-            p = np.poly1d(zero_polys[0, :])
-            p2 = np.poly1d(zero_polys[1, :])
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess, p(freqs[z - 1 : z + 3] - f0_guess)
-            )
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess, p2(freqs[z - 1 : z + 3] - f0_guess)
-            )
-            plt.legend(loc=0)
-
-    zeffs = 2 / (slopes * f0s[np.newaxis, :])
-    # Take signs with respect to first port
-    zsigns = np.sign(zmat[zeros, 0, :])
-    fzpfs = zsigns.transpose() * np.sqrt(hbar * abs(zeffs) / 2)
-
-    H = black_box_hamiltonian(f0s, ljs, fzpfs, cos_trunc, fock_trunc)
-    return make_dispersive(H, fock_trunc, fzpfs, f0s)
+    f_nd_hz, chi_nd_mhz, phi_zpf, f0s_hz = immittance_quantization(
+        freqs,
+        zmat,
+        ljs,
+        method=method,
+        cos_trunc=cos_trunc,
+        fock_trunc=fock_trunc,
+        show_fit=show_fit,
+    )
+    # Match make_dispersive units: chis in Hz (negative anharmonicity), fzpfs in Webers
+    chis_hz = -1.0e6 * chi_nd_mhz
+    fzpfs_wb = fluxQ * phi_zpf
+    return f_nd_hz, chis_hz, fzpfs_wb, f0s_hz
 
 
 black_box_hamiltonian_nq = black_box_hamiltonian_nq
