@@ -673,7 +673,7 @@ class QuantumAnalysis(object):
             logger.debug(locals()[x])
 
         PHI_zpf = CalcsBasic.epr_to_zpf(PJ, SJ, Om, EJ)
-        n_zpf = CalcsBasic.epr_cap_to_nzpf(PJ, SJ, Om, Ec)
+        n_zpf = CalcsBasic.epr_cap_to_nzpf(PJ_cap, SJ, Om, Ec)
 
         return PJ, SJ, Om, EJ, PHI_zpf, PJ_cap, n_zpf  # All as np.array
 
@@ -749,7 +749,7 @@ class QuantumAnalysis(object):
         self.n_modes = len(modes)
         self.modes[variation] = modes
 
-        if (fock_trunc is None) or (cos_trunc is None):
+        if (fock_trunc is None) or (cos_trunc is None and not use_full_cos):
             fock_trunc = cos_trunc = None
 
         if print_result:
@@ -779,7 +779,7 @@ class QuantumAnalysis(object):
             SJ = SJ[modes, :]
             Om = Om[modes, :][:, modes]
             PHI_zpf = PHI_zpf[modes, :]
-            PJ_cap = PJ_cap[:, junctions]
+            PJ_cap = PJ_cap[modes, :]
 
         # Analytic 4-th order
         CHI_O1 = 0.25 * Om @ PJ @ inv(EJ) @ PJ.T @ Om * 1000.0  # MHz
@@ -789,7 +789,7 @@ class QuantumAnalysis(object):
         CHI_O1 = divide_diagonal_by_2(CHI_O1)  # Make the diagonals alpha
 
         # Numerical diag
-        if cos_trunc is not None or use_full_cos:
+        if fock_trunc is not None and (cos_trunc is not None or use_full_cos):
             f1_ND, CHI_ND = epr_numerical_diagonalization(
                 freqs_hfss,
                 Ljs,
@@ -888,7 +888,7 @@ class QuantumAnalysis(object):
         """
         Utility reporting function
         """
-        if variation is int:
+        if isinstance(variation, int):
             variation = str(variation)
 
         if len(self.hfss_vars_diff_idx) > 0:
