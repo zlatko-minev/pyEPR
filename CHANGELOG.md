@@ -20,6 +20,29 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Bug fixes
 
+- **`QuantumAnalysis.get_epr_base_matrices`: `n_zpf` now uses capacitive
+  participation `PJ_cap`.** Previously it passed the inductive participation
+  matrix `PJ` to `CalcsBasic.epr_cap_to_nzpf`, overestimating junction charge
+  zero-point fluctuations (`n_zpf`) when `PJ_cap` differs from `PJ`.
+- **`DistributedAnalysis.calc_p_junction`: `I_peak` and `V_peak` now return all
+  junctions instead of only the last.** Previously the loop returned the last
+  iteration's scalar `I_peak` / `V_peak` rather than the accumulated
+  per-junction dictionaries (`I_peak_` / `V_peak_`). Note that for
+  multi-junction designs this changes the shape of the returned `I_peak` and
+  `V_peak` `pandas.Series` from length 1 to length `n_junctions` (indexed by
+  junction name).
+- **`QuantumAnalysis.analyze_variation`: fixed `PJ_cap` mode slicing and
+  `use_full_cos=True` with `cos_trunc=None`.** Mode-subset selection now slices
+  rows (`PJ_cap[modes, :]`) instead of columns (`PJ_cap[:, junctions]`), and
+  full-cosine diagonalization runs when `use_full_cos=True` and
+  `cos_trunc=None` (provided `fock_trunc` is set).
+- **`QuantumAnalysis.get_variation_str`:** replaced `variation is int` with
+  `isinstance(variation, int)` so integer variation indices are converted to
+  strings.
+- **`DistributedAnalysis.calc_current`:** cached `v_calc_real.evaluate(lv=lv)`
+  so the real voltage line integral is evaluated once instead of twice.
+- **`Convert.available_units`:** added the missing comma between `"Wb"` and
+  `"J"` (previously concatenated into `"WbJ"`).
 - **`hfss_report_f_convergence` did not set the line width** on AEDT 2022 R2
   and later (#190). AEDT's curve names include the variation, so the names
   now come from AEDT, and a failure is logged instead of ignored.

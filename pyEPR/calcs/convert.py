@@ -66,7 +66,8 @@ class Convert:
         "Hz",  # Hertz
         "Ohm",  # Ohms
         "Ω",  # Ohms
-        "Wb" "J",  # Webers  # Joules
+        "Wb",  # Webers
+        "J",  # Joules
         "A",  # Amps
     ]
 
