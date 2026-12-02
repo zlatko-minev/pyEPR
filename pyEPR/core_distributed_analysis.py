@@ -15,8 +15,7 @@ Copyright Zlatko Minev, Zaki Leghtas, and the pyEPR team
 
 from __future__ import print_function  # Python 2.7 and 3 compatibility
 
-from typing import List
-
+from typing import List, Optional
 import pickle
 import sys
 import time
@@ -31,6 +30,7 @@ import pandas as pd
 from . import Dict, config, logger
 from .ansys import CalcObject, ConstantVecCalcObject, set_property, ureg
 from .calcs.constants import epsilon_0
+from .io_hdf5 import is_hdf5_file, load_epr_hdf5, save_epr_hdf5
 from .project_info import ProjectInfo
 from .reports import (
     plot_convergence_f_vspass,
@@ -621,6 +621,7 @@ class DistributedAnalysis(object):
         volume: str = "Deprecated",
         smooth: bool = False,
         obj_dims: int = 3,
+        surface: bool = False,
     ):
         r"""
         Calculates two times the peak electric energy, or 4 times the RMS,
@@ -636,6 +637,7 @@ class DistributedAnalysis(object):
             obj (string | 'AllObjects'): Name of the object to integrate over
             smooth (bool | False) : Smooth the electric field or not when performing calculation
             obj_dims (int | 3) : 1 - line, 2 - surface, 3 - volume. Default volume
+            surface (bool | False) : Shortcut to set ``obj_dims=2`` for surface integrations.
 
         Example:
             Example use to calculate the energy participation ratio (EPR) of a substrate
@@ -653,6 +655,9 @@ class DistributedAnalysis(object):
                 'The use of the "volume" argument is deprecated... use "obj" instead'
             )
             obj = volume
+
+        if surface:
+            obj_dims = 2
 
         calcobject = CalcObject([], self.setup)
 
@@ -955,6 +960,60 @@ class DistributedAnalysis(object):
 
         return Qseamsweep
 
+    def clear_field_energy_cache(self):
+        """Clear any cached per-mode field energy accumulators (``U_E``, ``U_H``)."""
+        for attr in ("_field_energy_cache", "U_E", "U_H"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+
+    def calc_surf_loss(
+        self,
+        mode: int,
+        variation: str,
+        surface: str,
+        U_E: Optional[float] = None,
+        th: Optional[float] = None,
+        eps_r: Optional[float] = None,
+        tan_delta_surf: Optional[float] = None,
+    ) -> dict:
+        """Compute dielectric surface participation and quality factor for ``surface``."""
+        if U_E is None:
+            U_E = self.calc_energy_electric(variation)
+        th_v = config.dissipation.th if th is None else float(th)
+        eps_r_v = config.dissipation.eps_r if eps_r is None else float(eps_r)
+        tan_v = config.dissipation.tan_delta_surf if tan_delta_surf is None else float(tan_delta_surf)
+
+        u_surf_raw = self.calc_energy_electric(variation, obj=surface, surface=True)
+        u_surf = float(u_surf_raw) * th_v * epsilon_0 * eps_r_v
+        p_surf = u_surf / float(U_E) if U_E else 0.0
+        q_surf = (1.0 / (p_surf * tan_v)) if (p_surf > 0.0 and tan_v > 0.0) else np.inf
+        return {"p_surf": p_surf, "Q_surf": q_surf}
+
+    def get_Q_resistive(
+        self,
+        surface: str,
+        mode: int,
+        variation: str,
+        Rs: Optional[float] = None,
+        U_H: Optional[float] = None,
+    ) -> pd.Series:
+        """Compute surface resistive conductor quality factor for ``surface``."""
+        if U_H is None:
+            U_H = self.calc_energy_magnetic(variation)
+        self.solutions.set_mode(mode + 1, 0)
+        freqs_bare_vals = self.get_freqs_bare(variation)[1]
+        omega = 2.0 * np.pi * float(freqs_bare_vals[mode]) * 1e9
+        lv = self._get_lv(variation)
+
+        calcobject = CalcObject([], self.setup)
+        vec_h = calcobject.getQty("H")
+        h_mag2 = vec_h.dot(vec_h.conj()).real().integrate_surf(name=surface)
+        h_surf = float(h_mag2.evaluate(lv=lv))
+        rs_val = float(Rs) if Rs is not None else float(getattr(config.dissipation, "Rs", 1e-5))
+        p_cond = (rs_val * h_surf) / (omega * float(U_H)) if (omega > 0.0 and U_H) else 0.0
+        q_res = (1.0 / p_cond) if p_cond > 0.0 else np.inf
+        return pd.Series({f"Q_resistive_{surface}": q_res})
+
     def get_Qdielectric(self, dielectric, mode, variation, U_E=None):
         if U_E is None:
             U_E = self.calc_energy_electric(variation)
@@ -1207,7 +1266,7 @@ class DistributedAnalysis(object):
         # Rerun previously analyze variations from load filename
         return self._previously_analyzed
 
-    def get_junctions_L_and_C(self, variation: str):
+    def get_junctions_L_and_C(self, variation: str, default_Cj_F: float = 0.0):
         """
         Returns a pandas Series with the index being the junction name as specified in the
         project_info.
@@ -1218,6 +1277,8 @@ class DistributedAnalysis(object):
         Args:
             variation (str) : label such as '0' or 'all', in which case return
             pandas table for all variations
+            default_Cj_F (float) : fallback junction capacitance in Farads when
+                neither ``Cj_variable`` nor ``Cj_farads`` is specified (default ``0.0``).
         """
         if variation == "all":
             # for all variations and concat
@@ -1230,15 +1291,29 @@ class DistributedAnalysis(object):
                 _variables = self._hfss_variables[variation]
 
                 def _parse(name):
+                    key = val[name]
+                    raw = _variables.get("_" + key, _variables.get(key))
                     return (
-                        ureg.Quantity(_variables["_" + val[name]])
+                        ureg.Quantity(raw)
                         .to_base_units()
                         .magnitude
                     )
 
-                Ljs[junc_name] = _parse("Lj_variable")
-                Cjs[junc_name] = 2e-15  # _parse(
-                # 'Cj_variable') if 'Cj_variable' in val else 0
+                if val.get("Lj_henries") is not None:
+                    Ljs[junc_name] = float(val["Lj_henries"])
+                else:
+                    Ljs[junc_name] = _parse("Lj_variable")
+
+                if val.get("Cj_farads") is not None:
+                    Cjs[junc_name] = float(val["Cj_farads"])
+                elif "Cj_variable" in val and val["Cj_variable"]:
+                    cj_var = val["Cj_variable"]
+                    if ("_" + cj_var) in _variables or cj_var in _variables:
+                        Cjs[junc_name] = float(_parse("Cj_variable"))
+                    else:
+                        Cjs[junc_name] = float(default_Cj_F)
+                else:
+                    Cjs[junc_name] = float(default_Cj_F)
 
         return Ljs, Cjs
 
@@ -1607,13 +1682,18 @@ class DistributedAnalysis(object):
 
         return new_res  # dict of keys now
 
-    def save(self, project_info: dict = None):
-        """Save results to self.data_filename
+    def save(self, project_info: dict = None, format: str = "auto"):
+        """Save results to ``self.data_filename``.
 
-        Keyword Arguments:
-            project_info {dict} -- [description] (default: {None})
+        Parameters
+        ----------
+        project_info : dict, optional
+            Serialized project info dictionary (defaults to ``self.pinfo.save()``).
+        format : {"auto", "hdf5", "pickle"}, optional
+            Serialization backend.  ``"auto"`` selects HDF5 when
+            ``self.data_filename`` ends in ``.h5`` or ``.hdf5``, and preserves
+            pickle for legacy ``.npz`` paths.
         """
-
         if project_info is None:
             project_info = self.pinfo.save()
 
@@ -1622,16 +1702,24 @@ class DistributedAnalysis(object):
             results=self.results,
         )
 
+        fmt = str(format).lower()
+        suffix = Path(self.data_filename).suffix.lower()
+        use_hdf5 = (fmt == "hdf5") or (fmt == "auto" and suffix in (".h5", ".hdf5"))
+        if use_hdf5:
+            save_epr_hdf5(self.data_filename, to_save)
+            return
+
+        if fmt not in ("auto", "pickle"):
+            raise ValueError(f"Unknown save format {format!r}; expected 'auto', 'hdf5', or 'pickle'.")
+
         with open(str(self.data_filename), "wb") as handle:
-            pickle.dump(to_save, handle)  # , protocol=pickle.HIGHEST_PROTOCOL)
+            pickle.dump(to_save, handle)
 
     def load(self, filepath=None):
-        """Utility function to load results file
-
-        Keyword Arguments:
-            filepath {[type]} -- [description] (default: {None})
-        """
+        """Utility function to load results file (auto-detecting HDF5 vs pickle)."""
         filepath = filepath or self.data_filename
+        if is_hdf5_file(filepath):
+            return load_epr_hdf5(filepath)
 
         with open(str(filepath), "rb") as handle:
             loaded = pickle.load(handle)

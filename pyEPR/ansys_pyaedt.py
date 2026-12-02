@@ -50,12 +50,17 @@ Example
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import math
 import os
+import pickle
 import tempfile
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+import pandas as pd
+from addict import Dict as AddictDict
 
 __all__ = ["PyaedtDistributedAnalysis", "compute_p_mj"]
 
@@ -151,18 +156,21 @@ class _GrpcFieldCalc:
        ``EnterLine`` / ``Integrate`` themselves are all fine over gRPC.
     """
 
-    def __init__(self, hfss, setup_solution: str):
+    def __init__(self, hfss, setup_solution: str, n_modes: Optional[int] = None):
         self._ofr = hfss.ofieldsreporter
         self._sol = hfss.odesign.GetModule("Solutions")
         self._setup = setup_solution
         self._wdir = getattr(hfss, "working_directory", None) or tempfile.gettempdir()
+        self._n_modes = n_modes
 
-    def set_mode(self, mode_index_0based: int, phase: float = 0.0) -> None:
+    def set_mode(
+        self, mode_index_0based: int, phase: float = 0.0, n_modes: Optional[int] = None
+    ) -> None:
         """Normalize fields to one eigenmode via EditSources (over gRPC)."""
         n = mode_index_0based + 1            # HFSS is 1-based
-        n_modes = max(10, n)
-        mags = ["1" if i + 1 == n else "0" for i in range(n_modes)]
-        phs = [str(phase) if i + 1 == n else "0" for i in range(n_modes)]
+        total_modes = max(n, int(n_modes or self._n_modes or 10))
+        mags = ["1" if i + 1 == n else "0" for i in range(total_modes)]
+        phs = [str(phase) if i + 1 == n else "0" for i in range(total_modes)]
         self._sol.EditSources(
             [
                 ["FieldType:=", "EigenPeakElectricField"],
@@ -198,6 +206,31 @@ class _GrpcFieldCalc:
             o.CalcOp("Dot")
             o.CalcOp("Real")
             o.EnterVol(obj)
+            o.CalcOp("Integrate")
+        return self._evaluate(build)
+
+    def energy_magnetic(self, obj: str = "AllObjects") -> float:
+        """Raw magnetic integral ``Re∫ H·μ·H* dV`` (= 4·U_H) over ``obj``, over gRPC."""
+        def build(o):
+            o.EnterQty("H")
+            o.ClcMaterial("Permeability (mu)", "mult")
+            o.EnterQty("H")
+            o.CalcOp("Conj")
+            o.CalcOp("Dot")
+            o.CalcOp("Real")
+            o.EnterVol(obj)
+            o.CalcOp("Integrate")
+        return self._evaluate(build)
+
+    def surface_energy(self, surface: str) -> float:
+        """Surface electric field integral ``Re∫ E·E* dS`` over ``surface``, over gRPC."""
+        def build(o):
+            o.EnterQty("E")
+            o.EnterQty("E")
+            o.CalcOp("Conj")
+            o.CalcOp("Dot")
+            o.CalcOp("Real")
+            o.EnterSurf(surface)
             o.CalcOp("Integrate")
         return self._evaluate(build)
 
@@ -277,11 +310,15 @@ class PyaedtDistributedAnalysis:
         aedt_version: str = "2026.1",
         non_graphical: bool = False,
         new_desktop: bool = False,
+        student_version: bool = False,
+        data_filename: Optional[str] = None,
     ):
         self.pinfo = project_info
         self.aedt_version = aedt_version
         self.non_graphical = non_graphical
         self.new_desktop = new_desktop
+        self.student_version = bool(student_version)
+        self.data_filename = data_filename
 
         self._hfss = None
         self.junction_names: List[str] = list(getattr(project_info, "junctions", {}) or {})
@@ -292,6 +329,7 @@ class PyaedtDistributedAnalysis:
         self.PJ: Optional[np.ndarray] = None
         self.SJ: Optional[np.ndarray] = None
         self.results: Dict = {}
+        self.variation_results: Dict = OrderedDict()
 
     # ---- connection --------------------------------------------------------
     @property
@@ -311,24 +349,25 @@ class PyaedtDistributedAnalysis:
         sessions = {}
         try:
             sessions = active_sessions(
-                version=self.aedt_version, student_version=False,
+                version=self.aedt_version, student_version=self.student_version,
                 non_graphical=False) or {}
         except Exception:
             sessions = {}
         grpc = {pid: port for pid, port in sessions.items() if port and port > 0}
 
+        extra_kw = {"student_version": True} if self.student_version else {}
         if grpc:
             owner = _owning_session_from_lock(project_path, grpc)
             pid, port = owner if owner else (next(iter(grpc)), grpc[next(iter(grpc))])
             self._hfss = Hfss(
                 project=project_path, design=self.pinfo.design_name,
                 version=self.aedt_version, port=port, aedt_process_id=pid,
-                new_desktop=False, non_graphical=False)
+                new_desktop=False, non_graphical=False, **extra_kw)
         else:
             self._hfss = Hfss(
                 project=project_path, design=self.pinfo.design_name,
                 version=self.aedt_version, non_graphical=self.non_graphical,
-                new_desktop=self.new_desktop)
+                new_desktop=self.new_desktop, **extra_kw)
         return self
 
     def disconnect(self):
@@ -378,55 +417,125 @@ class PyaedtDistributedAnalysis:
             except OSError:
                 pass
 
-    def do_EPR_analysis(self, variation: str = "", modes: Optional[List[int]] = None):
-        """Extract ``p_mj``, signs, frequencies and ``L_j`` for every mode — pure gRPC.
+    def do_EPR_analysis(
+        self,
+        variation: str = "",
+        modes: Optional[List[int]] = None,
+        variations: Optional[List[str]] = None,
+    ):
+        """Extract ``p_mj``, signs, frequencies and ``L_j`` for one or more variations — pure gRPC.
 
         Populates ``self.freqs_GHz``, ``self.Ljs``, ``self.PJ`` (M×J), ``self.SJ``
-        (M×J). Returns ``self``.
+        (M×J) for the latest/primary variation, and stores all variations in
+        ``self.variation_results`` for :meth:`save` / :meth:`to_quantum_analysis`.
         """
         if self._hfss is None:
             self.connect()
         setup_solution = f"{self.pinfo.setup_name} : LastAdaptive"
-        fc = _GrpcFieldCalc(self._hfss, setup_solution)
 
-        freqs = self._eigenfrequencies(setup_solution, variation)
-        if modes is None:
-            modes = list(range(len(freqs)))
-        freqs = freqs[modes]
-        M = len(modes)
+        var_list = [variation] if variations is None else list(variations)
+        for v_idx, var_str in enumerate(var_list):
+            var_label = str(v_idx) if variations is not None or var_str == "" else str(var_str)
+            all_freqs = self._eigenfrequencies(setup_solution, var_str)
+            fc = _GrpcFieldCalc(self._hfss, setup_solution, n_modes=len(all_freqs))
 
-        jnames = self.junction_names
-        J = len(jnames)
-        jdicts = [self.pinfo.junctions[n] for n in jnames]
-        Ljs = np.array([self._resolve_Lj(jd) for jd in jdicts]) if J else np.array([])
+            sel_modes = list(range(len(all_freqs))) if modes is None else list(modes)
+            freqs = all_freqs[sel_modes]
+            M = len(sel_modes)
 
-        PJ = np.zeros((M, J))
-        SJ = np.ones((M, J), dtype=int)
+            jnames = self.junction_names
+            J = len(jnames)
+            jdicts = [self.pinfo.junctions[n] for n in jnames]
+            Ljs = np.array([self._resolve_Lj(jd) for jd in jdicts]) if J else np.array([])
+            Cjs = np.array([float(jd.get("Cj_farads", 0.0) or 0.0) for jd in jdicts]) if J else np.array([])
 
-        for mi, mode in enumerate(modes):
-            fc.set_mode(mode)                          # EditSources normalization (gRPC)
-            U_E_raw = fc.energy_electric("AllObjects")
-            Ucaps, Vs = [], []
-            for jd in jdicts:
-                V = fc.line_voltage(jd["line"])
-                Vs.append(V)
-                Ucaps.append(0.5 * float(jd.get("Cj_farads", 0.0) or 0.0) * V * V)
-            for ji, jd in enumerate(jdicts):
-                p, s = compute_p_mj(
-                    V_peak=Vs[ji], freq_hz=float(freqs[mi]) * 1e9,
-                    Lj_henries=float(Ljs[ji]), U_E_raw=U_E_raw,
-                    Cj_farads=float(jd.get("Cj_farads", 0.0) or 0.0),
-                    sum_Ucap_other=sum(Ucaps) - Ucaps[ji],
-                )
-                PJ[mi, ji] = p
-                SJ[mi, ji] = s
+            PJ = np.zeros((M, J))
+            SJ = np.ones((M, J), dtype=int)
+            U_E_list = []
 
-        self.freqs_GHz, self.Ljs, self.PJ, self.SJ = freqs, Ljs, PJ, SJ
-        self.results = {
-            "freqs_hfss_GHz": freqs, "Ljs": Ljs, "Pm": PJ, "Sm": SJ,
-            "junctions": jnames, "modes": modes,
-        }
+            for mi, mode in enumerate(sel_modes):
+                fc.set_mode(mode, n_modes=len(all_freqs))
+                U_E_raw = fc.energy_electric("AllObjects")
+                U_E_list.append(U_E_raw)
+                Ucaps, Vs = [], []
+                for jd in jdicts:
+                    V = fc.line_voltage(jd["line"])
+                    Vs.append(V)
+                    Ucaps.append(0.5 * float(jd.get("Cj_farads", 0.0) or 0.0) * V * V)
+                for ji, jd in enumerate(jdicts):
+                    p, s = compute_p_mj(
+                        V_peak=Vs[ji], freq_hz=float(freqs[mi]) * 1e9,
+                        Lj_henries=float(Ljs[ji]), U_E_raw=U_E_raw,
+                        Cj_farads=float(jd.get("Cj_farads", 0.0) or 0.0),
+                        sum_Ucap_other=sum(Ucaps) - Ucaps[ji],
+                    )
+                    PJ[mi, ji] = p
+                    SJ[mi, ji] = s
+
+            self.freqs_GHz, self.Ljs, self.PJ, self.SJ = freqs, Ljs, PJ, SJ
+            self.results = {
+                "freqs_hfss_GHz": freqs, "Ljs": Ljs, "Pm": PJ, "Sm": SJ,
+                "junctions": jnames, "modes": sel_modes,
+            }
+            mode_out = list(range(M))
+            self.variation_results[var_label] = {
+                "Pm": pd.DataFrame(PJ, index=mode_out, columns=jnames),
+                "Pm_cap": pd.DataFrame(np.zeros((M, J)), index=mode_out, columns=jnames),
+                "Sm": pd.DataFrame(SJ, index=mode_out, columns=[f"s_{n}" for n in jnames]),
+                "Om": pd.DataFrame({m: pd.Series({"freq_GHz": float(freqs[m])}) for m in mode_out}),
+                "sols": pd.DataFrame({"U_H": U_E_list, "U_E": U_E_list}, index=mode_out),
+                "Qm_coupling": pd.DataFrame(np.full((M, max(J, 1)), np.inf), index=mode_out, columns=jnames or ["port_0"]),
+                "Ljs": pd.Series(Ljs, index=jnames, dtype="float64"),
+                "Cjs": pd.Series(Cjs, index=jnames, dtype="float64"),
+                "Qs": pd.Series(np.full(M, np.inf), index=mode_out, dtype="float64"),
+                "freqs_hfss_GHz": pd.Series(freqs, index=mode_out, dtype="float64"),
+                "hfss_variables": pd.Series({"_variation": var_str or var_label}, dtype="object"),
+                "modes": mode_out,
+                "I_peak": pd.Series({m: pd.Series(np.zeros(J), index=jnames) for m in mode_out}),
+                "V_peak": pd.Series({m: pd.Series(np.zeros(J), index=jnames) for m in mode_out}),
+                "ansys_energies": {m: {"U_H": U_E_list[m], "U_E": U_E_list[m], "U_tot_ind": U_E_list[m], "U_tot_cap": U_E_list[m], "U_norm": U_E_list[m]} for m in mode_out},
+                "mesh": None,
+                "convergence": None,
+                "convergence_f_pass": None,
+            }
         return self
+
+    def save(self, filename: Optional[str] = None, format: str = "auto") -> str:
+        """Persist multi-variation PyAEDT results to HDF5 or pickle."""
+        from .io_hdf5 import save_epr_hdf5  # pylint: disable=import-outside-toplevel
+
+        if filename is not None:
+            self.data_filename = str(filename)
+        elif self.data_filename is None:
+            fd, tmp_name = tempfile.mkstemp(suffix=".npz", prefix="pyaedt_epr_")
+            os.close(fd)
+            self.data_filename = tmp_name
+
+        payload = {
+            "project_info": {
+                "project_name": getattr(self.pinfo, "project_name", "pyaedt_project"),
+                "design_name": getattr(self.pinfo, "design_name", "pyaedt_design"),
+                "junctions": dict(getattr(self.pinfo, "junctions", {}) or {}),
+            },
+            "results": dict(self.variation_results),
+        }
+        fmt = str(format).lower()
+        suffix = Path(self.data_filename).suffix.lower()
+        if fmt == "hdf5" or (fmt == "auto" and suffix in (".h5", ".hdf5")):
+            return save_epr_hdf5(self.data_filename, payload)
+        with open(self.data_filename, "wb") as fh:
+            pickle.dump(payload, fh)
+        return self.data_filename
+
+    def to_quantum_analysis(self, do_print_info: bool = False, save_first: bool = True, **kwargs):
+        """Hand off extracted PyAEDT results directly to :class:`~pyEPR.QuantumAnalysis`."""
+        from .core_quantum_analysis import QuantumAnalysis  # pylint: disable=import-outside-toplevel
+
+        if not self.variation_results:
+            raise RuntimeError("call do_EPR_analysis() before to_quantum_analysis()")
+        if save_first or not self.data_filename or not Path(self.data_filename).is_file():
+            self.save()
+        return QuantumAnalysis(self.data_filename, do_print_info=do_print_info, **kwargs)
 
     # ---- hand off to pyEPR's physics --------------------------------------
     def epr_zpf(self) -> np.ndarray:

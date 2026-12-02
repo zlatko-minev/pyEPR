@@ -17,4 +17,7 @@ Submodules
    pyEPR.calcs.convert
    pyEPR.calcs.dvr_solver
    pyEPR.calcs.hamiltonian
+   pyEPR.calcs.immittance
+   pyEPR.calcs.open_system
+   pyEPR.calcs.potentials
    pyEPR.calcs.transmon

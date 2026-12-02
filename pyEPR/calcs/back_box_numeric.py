@@ -711,66 +711,51 @@ def make_dispersive(
 
 
 def black_box_hamiltonian_nq(
-    freqs, zmat, ljs, cos_trunc=6, fock_trunc=8, show_fit=False
+    freqs, zmat, ljs, cos_trunc=6, fock_trunc=8, show_fit=False, method="aaa"
 ):
+    """Multi-port black-box quantization from a frequency-dependent ``Z(f)`` matrix.
+
+    Delegates to :func:`~pyEPR.calcs.immittance.immittance_quantization` and
+    returns ``(f1s_hz, chis_hz, fzpfs_wb, f0s_hz)`` matching
+    :func:`make_dispersive`.
+
+    Parameters
+    ----------
+    freqs : array-like
+        Frequency grid in Hz (or GHz when ``max(freqs) < 1e6``).
+    zmat : array-like
+        Complex impedance matrices of shape ``(N_f, J, J)``.
+    ljs : array-like
+        Linearized junction inductances in Henries, length ``J``.
+    cos_trunc : int, optional
+        Cosine Taylor truncation order.  Default ``6``.
+    fock_trunc : int or sequence of int, optional
+        Fock space truncation.  Default ``8``.
+    show_fit : bool, optional
+        Plot susceptance zero crossings.  Default ``False``.
+    method : {"aaa", "poly"}, optional
+        Immittance model used to locate eigen-zeros and Foster slopes.  Default ``"aaa"``.
+
+    Returns
+    -------
+    tuple
+        ``(f1s_hz, chis_hz, fzpfs_wb, f0s_hz)``.
     """
-    N-Qubit version of bbq, based on the full Z-matrix
-    Currently reproduces 1-qubit data, untested on n-qubit data
-    Assume: Solve the model without loss in HFSS.
-    """
-    nf = len(freqs)
-    nj = len(ljs)
-    assert zmat.shape == (nf, nj, nj)
+    from .immittance import immittance_quantization  # pylint: disable=import-outside-toplevel
 
-    imY = (1 / zmat[:, 0, 0]).imag
-    # zeros where the sign changes from negative to positive
-
-    (zeros,) = np.where((imY[:-1] <= 0) & (imY[1:] > 0))
-    nz = len(zeros)
-
-    imYs = np.array([1 / zmat[:, i, i] for i in range(nj)]).imag
-    f0s = np.zeros(nz)
-    slopes = np.zeros((nj, nz))
-    import matplotlib.pyplot as plt
-
-    # Fit a second order polynomial in the region around the zero
-    # Extract the exact location of the zero and the associated slope
-    # If you need better than second order fit, you're not sampling finely enough
-    for i, z in enumerate(zeros):
-        f0_guess = (freqs[z + 1] + freqs[z]) / 2
-        zero_polys = np.polyfit(
-            freqs[z - 1 : z + 3] - f0_guess, imYs[:, z - 1 : z + 3].transpose(), 2
-        )
-        zero_polys = zero_polys.transpose()
-        f0s[i] = f0 = min(np.roots(zero_polys[0]), key=lambda r: abs(r)) + f0_guess
-        for j, p in enumerate(zero_polys):
-            slopes[j, i] = np.polyval(np.polyder(p), f0 - f0_guess)
-        if show_fit:
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess,
-                imYs[:, z - 1 : z + 3].transpose(),
-                lw=1,
-                ls="--",
-                marker="o",
-                label=str(f0),
-            )
-            p = np.poly1d(zero_polys[0, :])
-            p2 = np.poly1d(zero_polys[1, :])
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess, p(freqs[z - 1 : z + 3] - f0_guess)
-            )
-            plt.plot(
-                freqs[z - 1 : z + 3] - f0_guess, p2(freqs[z - 1 : z + 3] - f0_guess)
-            )
-            plt.legend(loc=0)
-
-    zeffs = 2 / (slopes * f0s[np.newaxis, :])
-    # Take signs with respect to first port
-    zsigns = np.sign(zmat[zeros, 0, :])
-    fzpfs = zsigns.transpose() * np.sqrt(hbar * abs(zeffs) / 2)
-
-    H = black_box_hamiltonian(f0s, ljs, fzpfs, cos_trunc, fock_trunc)
-    return make_dispersive(H, fock_trunc, fzpfs, f0s)
+    f_nd_hz, chi_nd_mhz, phi_zpf, f0s_hz = immittance_quantization(
+        freqs,
+        zmat,
+        ljs,
+        method=method,
+        cos_trunc=cos_trunc,
+        fock_trunc=fock_trunc,
+        show_fit=show_fit,
+    )
+    # Match make_dispersive units: chis in Hz (negative anharmonicity), fzpfs in Webers
+    chis_hz = -1.0e6 * chi_nd_mhz
+    fzpfs_wb = fluxQ * phi_zpf
+    return f_nd_hz, chis_hz, fzpfs_wb, f0s_hz
 
 
 black_box_hamiltonian_nq = black_box_hamiltonian_nq

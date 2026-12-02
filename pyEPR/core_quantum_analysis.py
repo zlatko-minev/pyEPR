@@ -11,13 +11,14 @@ Copyright Zlatko Minev, Zaki Leghtas, and the pyEPR team
 
 from __future__ import print_function  # Python 2.7 and 3 compatibility
 
-from typing import List
+from typing import Dict, List, Optional
 import pickle
 import sys
 import time
 from collections import OrderedDict
 from pathlib import Path
 from .calcs.convert import Convert
+from .io_hdf5 import is_hdf5_file, load_epr_hdf5
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -157,8 +158,63 @@ class HamiltonianResultsContainer(OrderedDict):
         else:
             return z
 
+    @staticmethod
+    def _lookup_var_value(hfss_vars, var_name: str):
+        """Fetch variable value from ``hfss_variables`` checking both ``_name`` and ``name``."""
+        if f"_{var_name}" in hfss_vars:
+            return hfss_vars[f"_{var_name}"]
+        if var_name in hfss_vars:
+            return hfss_vars[var_name]
+        raise KeyError(f"Sweep variable {var_name!r} not found in hfss_variables.")
+
+    @staticmethod
+    def _var_to_numeric(raw_val):
+        """Convert an HFSS variable string/scalar into a numeric value when possible."""
+        if isinstance(raw_val, (int, float, np.integer, np.floating)):
+            return float(raw_val)
+        try:
+            return float(ureg.Quantity(raw_val).magnitude)
+        except Exception:
+            return raw_val
+
+    def _filter_variations_by_fixed(
+        self, variations: list, fixed_variables: Optional[Dict]
+    ) -> list:
+        """Filter ``variations`` keeping only entries matching ``fixed_variables``."""
+        if not fixed_variables:
+            return list(variations)
+        matched = []
+        for v_key in variations:
+            hvars = self[v_key]["hfss_variables"]
+            ok = True
+            for fname, fval in fixed_variables.items():
+                try:
+                    raw = self._lookup_var_value(hvars, fname)
+                except KeyError:
+                    ok = False
+                    break
+                if str(raw).strip() == str(fval).strip():
+                    continue
+                n_raw = self._var_to_numeric(raw)
+                n_tgt = self._var_to_numeric(fval)
+                if isinstance(n_raw, (int, float)) and isinstance(n_tgt, (int, float)):
+                    if not np.isclose(n_raw, n_tgt, rtol=1e-9, atol=1e-12):
+                        ok = False
+                        break
+                else:
+                    ok = False
+                    break
+            if ok:
+                matched.append(v_key)
+        return matched
+
     def vs_variations(
-        self, quantity: str, variations: list = None, vs="variation", to_dataframe=False
+        self,
+        quantity: str,
+        variations: list = None,
+        vs="variation",
+        to_dataframe=False,
+        fixed_variables: Optional[Dict] = None,
     ):
         """
 
@@ -177,20 +233,42 @@ class HamiltonianResultsContainer(OrderedDict):
             to_dataframe {bool} -- convert or not the result to dataframe.
                          Make sure to call only if it can be converted to a DataFrame or can
                          be concatenated into a multi-index DataFrame
+            fixed_variables {dict} -- Optional variable filter for multi-variable sweeps.
 
         Returns:
             [type] -- [description]
         """
-        variations = variations or self.keys()
+        variations = list(variations or self.keys())
+        if fixed_variables:
+            variations = self._filter_variations_by_fixed(variations, fixed_variables)
+            if not variations:
+                raise ValueError(
+                    f"No variations match fixed_variables={fixed_variables!r}."
+                )
 
         res = OrderedDict()
+        duplicates = []
         for key in variations:
             if vs == "variation":
                 res[key] = self[key][quantity]
             else:
-                # convert the key to numeric if possible
-                key_new = ureg.Quantity(self[key]["hfss_variables"]["_" + vs]).magnitude
-                res[key_new] = self[key][quantity]
+                raw_v = self._lookup_var_value(self[key]["hfss_variables"], vs)
+                key_new = self._var_to_numeric(raw_v)
+                if key_new in res:
+                    duplicates.append((key, key_new))
+                    # Preserve multi-variable rows via composite key if collision occurs
+                    alt_key = f"{key_new} ({key})"
+                    res[alt_key] = self[key][quantity]
+                else:
+                    res[key_new] = self[key][quantity]
+
+        if duplicates:
+            logger.warning(
+                "Duplicate values for sweep variable %r across %d variation(s); "
+                "pass `fixed_variables=...` to select a single 1D slice cleanly.",
+                vs,
+                len(duplicates),
+            )
 
         # Convert to dataframe
         z = res
@@ -205,29 +283,43 @@ class HamiltonianResultsContainer(OrderedDict):
 
     # Quick lookup function
 
-    def get_frequencies_HFSS(self, variations: list = None, vs="variation"):
+    def get_frequencies_HFSS(
+        self, variations: list = None, vs="variation", fixed_variables: Optional[Dict] = None
+    ):
         """See help for `vs_variations`"""
         return self.vs_variations(
-            "f_0", variations=variations, vs=vs, to_dataframe=True
+            "f_0", variations=variations, vs=vs, to_dataframe=True, fixed_variables=fixed_variables
         )
 
-    def get_frequencies_O1(self, variations: list = None, vs="variation"):
+    def get_frequencies_O1(
+        self, variations: list = None, vs="variation", fixed_variables: Optional[Dict] = None
+    ):
         """See help for `vs_variations`"""
         return self.vs_variations(
-            "f_1", variations=variations, vs=vs, to_dataframe=True
+            "f_1", variations=variations, vs=vs, to_dataframe=True, fixed_variables=fixed_variables
         )
 
-    def get_frequencies_ND(self, variations: list = None, vs="variation"):
+    def get_frequencies_ND(
+        self, variations: list = None, vs="variation", fixed_variables: Optional[Dict] = None
+    ):
         """See help for `vs_variations`"""
         return self.vs_variations(
-            "f_ND", variations=variations, vs=vs, to_dataframe=True
+            "f_ND", variations=variations, vs=vs, to_dataframe=True, fixed_variables=fixed_variables
         )
 
-    def get_chi_O1(self, variations: list = None, vs="variation"):
-        return self.vs_variations("chi_O1", variations=variations, vs=vs)
+    def get_chi_O1(
+        self, variations: list = None, vs="variation", fixed_variables: Optional[Dict] = None
+    ):
+        return self.vs_variations(
+            "chi_O1", variations=variations, vs=vs, fixed_variables=fixed_variables
+        )
 
-    def get_chi_ND(self, variations: list = None, vs="variation"):
-        return self.vs_variations("chi_ND", variations=variations, vs=vs)
+    def get_chi_ND(
+        self, variations: list = None, vs="variation", fixed_variables: Optional[Dict] = None
+    ):
+        return self.vs_variations(
+            "chi_ND", variations=variations, vs=vs, fixed_variables=fixed_variables
+        )
 
 
 class QuantumAnalysis(object):
@@ -273,9 +365,12 @@ class QuantumAnalysis(object):
             dict_file=Res_hamil_filename, data_dir=data_filename
         )
 
-        with open(str(data_filename), "rb") as handle:
-            # Contain everything: project_info and results
-            self.data = Dict(pickle.load(handle))
+        if is_hdf5_file(data_filename):
+            self.data = load_epr_hdf5(data_filename)
+        else:
+            with open(str(data_filename), "rb") as handle:
+                # Contain everything: project_info and results
+                self.data = Dict(pickle.load(handle))
 
         # Reverse from variations on outside to on inside
         results = DistributedAnalysis.results_variations_on_inside(self.data.results)
@@ -960,11 +1055,14 @@ class QuantumAnalysis(object):
         variations: list = None,
         fig=None,
         x_label: str = None,
+        fixed_variables: Optional[Dict] = None,
     ):
         """Plot Hamiltonian parameters (frequencies, anharmonicities, χ) versus a sweep variable.
 
         Produces a 2×2 grid of subplots: bare and dressed frequencies, χ matrix,
-        and participation ratios.
+        and quality factors.  Supports multi-variable HFSS sweeps cleanly via
+        ``fixed_variables`` filtering or automatic grouping by secondary swept
+        parameters (Issue #56).
 
         Parameters
         ----------
@@ -977,6 +1075,9 @@ class QuantumAnalysis(object):
             Existing figure to draw into.  If ``None``, a new figure is created.
         x_label : str, optional
             X-axis label.  Defaults to ``swp_variable``.
+        fixed_variables : dict, optional
+            Pin secondary sweep variables to specific values when plotting a
+            multi-variable sweep, e.g. ``{'gap': '20um'}``.
 
         Returns
         -------
@@ -999,127 +1100,170 @@ class QuantumAnalysis(object):
                 return df.iloc[np.argsort(numeric)]
             return df.sort_index()
 
-        f0 = _sort_numeric(
-            self.results.get_frequencies_HFSS(variations=variations, vs=swp_variable)
-            .transpose()
-        )
-        f1 = _sort_numeric(
-            self.results.get_frequencies_O1(variations=variations, vs=swp_variable)
-            .transpose()
-        )
-        f_ND = _sort_numeric(
-            self.results.get_frequencies_ND(variations=variations, vs=swp_variable)
-            .transpose()
-        )
-        # changed by Asaf from f0 as not all modes are always analyzed
-        mode_idx = list(f1.columns)
-        n_modes = len(mode_idx)
+        # Resolve variations filter and check for secondary swept variables (Issue #56)
+        base_vars = list(variations if variations is not None else self.results.keys())
+        if fixed_variables:
+            base_vars = self.results._filter_variations_by_fixed(base_vars, fixed_variables)
+            if not base_vars:
+                raise ValueError(
+                    f"No variations match fixed_variables={fixed_variables!r}."
+                )
 
-        ax = axs[0, 0]
-        ax.set_title("Modal frequencies (MHz)")
+        var_slices = [(None, base_vars)]
+        if swp_variable != "variation" and len(base_vars) > 1:
+            # Check if swp_variable takes duplicate values across base_vars
+            swp_vals = [
+                self.results._var_to_numeric(
+                    self.results._lookup_var_value(
+                        self.results[v]["hfss_variables"], swp_variable
+                    )
+                )
+                for v in base_vars
+            ]
+            if len(set(swp_vals)) < len(swp_vals):
+                # Group by remaining varying HFSS variables
+                other_keys = [
+                    k
+                    for k in self._hfss_variables.index
+                    if k.lstrip("_") != swp_variable
+                    and len({str(self.results[v]["hfss_variables"].get(k, "")) for v in base_vars}) > 1
+                ]
+                grouped: "OrderedDict[Tuple, List[str]]" = OrderedDict()
+                for v in base_vars:
+                    hv = self.results[v]["hfss_variables"]
+                    sig = tuple((ok.lstrip("_"), str(hv.get(ok, ""))) for ok in other_keys)
+                    grouped.setdefault(sig, []).append(v)
+                var_slices = [
+                    (
+                        ", ".join(f"{k}={val}" for k, val in sig) if sig else None,
+                        sub_vars,
+                    )
+                    for sig, sub_vars in grouped.items()
+                ]
 
-        # TODO: should move these kwargs to the config
-        cmap = cmap_discrete(n_modes)
-        kw = dict(ax=ax, color=cmap, legend=False, lw=0, ms=0)
+        first_slice = True
+        for slice_label, slice_vars in var_slices:
+            f0 = _sort_numeric(
+                self.results.get_frequencies_HFSS(variations=slice_vars, vs=swp_variable)
+                .transpose()
+            )
+            f1 = _sort_numeric(
+                self.results.get_frequencies_O1(variations=slice_vars, vs=swp_variable)
+                .transpose()
+            )
+            f_ND = _sort_numeric(
+                self.results.get_frequencies_ND(variations=slice_vars, vs=swp_variable)
+                .transpose()
+            )
+            # changed by Asaf from f0 as not all modes are always analyzed
+            mode_idx = list(f1.columns)
+            n_modes = len(mode_idx)
 
-        # Choose which freq should have the solid line drawn with it. ND if present, else f1
-        if f_ND.empty:
-            plt_me_line = f1
-            markerf1 = "o"
-        else:
-            plt_me_line = f_ND
-            markerf1 = "."
+            ax = axs[0, 0]
+            if first_slice:
+                ax.set_title("Modal frequencies (MHz)")
 
-            # plot the ND as points if present
-            f_ND.plot(**{**kw, **dict(marker="o", ms=4, zorder=30)})
+            cmap = cmap_discrete(n_modes)
+            kw = dict(ax=ax, color=cmap, legend=False, lw=0, ms=0)
 
-        f0.plot(**{**kw, **dict(marker="x", ms=2, zorder=10)})
-        f1.plot(**{**kw, **dict(marker=markerf1, ms=4, zorder=20)})
-        plt_me_line.plot(**{**kw, **dict(lw=1, alpha=0.6, color="grey")})
+            if f_ND.empty:
+                plt_me_line = f1
+                markerf1 = "o"
+            else:
+                plt_me_line = f_ND
+                markerf1 = "."
+                f_ND.plot(**{**kw, **dict(marker="o", ms=4, zorder=30)})
 
-        ############################################################################
-        # Axis: Quality factors
-        Qs = self.get_quality_factors(swp_variable=swp_variable)
-        Qs = Qs if variations is None else Qs[variations]
-        Qs = _sort_numeric(Qs.transpose())
+            f0.plot(**{**kw, **dict(marker="x", ms=2, zorder=10)})
+            f1.plot(**{**kw, **dict(marker=markerf1, ms=4, zorder=20)})
+            plt_me_line.plot(**{**kw, **dict(lw=1, alpha=0.6, color="grey")})
 
-        ax = axs[1, 0]
-        ax.set_title("Quality factors")
-        Qs.plot(ax=ax, lw=0, marker=markerf1, ms=4, legend=True, zorder=20, color=cmap)
-        Qs.plot(ax=ax, lw=1, alpha=0.2, color="grey", legend=False)
+            ########################################################################
+            # Axis: Quality factors
+            Qs = self.get_quality_factors(swp_variable=swp_variable, variations=slice_vars)
+            Qs = _sort_numeric(Qs.transpose())
 
-        df_Qs = np.isinf(Qs)
-        # pylint: disable=E1101
-        # Instance of 'ndarray' has no 'values' member (no-member)
-        Qs_val = df_Qs.values
-        Qs_inf = Qs_val.sum()
-        if not (len(Qs) == 0 or Qs_inf > 0):
-            ax.set_yscale("log")
+            ax = axs[1, 0]
+            if first_slice:
+                ax.set_title("Quality factors")
+            Qs.plot(
+                ax=ax,
+                lw=0,
+                marker=markerf1,
+                ms=4,
+                legend=first_slice,
+                zorder=20,
+                color=cmap,
+            )
+            Qs.plot(ax=ax, lw=1, alpha=0.2, color="grey", legend=False)
 
-        ############################################################################
-        # Axis: Alpha and chi
+            Qs_val = np.isinf(Qs.to_numpy())
+            Qs_inf = Qs_val.sum()
+            if not (len(Qs) == 0 or Qs_inf > 0):
+                ax.set_yscale("log")
 
-        axs[0][1].set_title("Anharmonicities (MHz)")
-        axs[1][1].set_title("Cross-Kerr frequencies (MHz)")
+            ########################################################################
+            # Axis: Alpha and chi
+            if first_slice:
+                axs[0][1].set_title("Anharmonicities (MHz)")
+                axs[1][1].set_title("Cross-Kerr frequencies (MHz)")
 
-        def plot_chi_alpha(chi, primary):
-            """
-            Internal function to plot chi and then also to plot alpha
-            """
-            idx = pd.IndexSlice
-            kw1 = dict(lw=0, ms=4, marker="o" if primary else "x")
-            kw2 = dict(lw=1, alpha=0.2, color="grey", label="_nolegend_")
-            # ------------------------
-            # Plot anharmonicity
-            ax = axs[0, 1]
-            for i, mode in enumerate(mode_idx):  # mode index number, mode index
-                alpha = chi.loc[idx[:, mode], mode].unstack(1)
-                alpha.columns = [mode]
-                alpha.plot(ax=ax, label=mode, color=cmap[i], **kw1)
-                if primary:
-                    alpha.plot(ax=ax, **kw2)
+            def plot_chi_alpha(chi, primary):
+                """Plot diagonal anharmonicities and off-diagonal cross-Kerr elements."""
+                idx = pd.IndexSlice
+                kw1 = dict(lw=0, ms=4, marker="o" if primary else "x")
+                kw2 = dict(lw=1, alpha=0.2, color="grey", label="_nolegend_")
+                ax_a = axs[0, 1]
+                for i, mode in enumerate(mode_idx):
+                    alpha = chi.loc[idx[:, mode], mode].unstack(1)
+                    alpha.columns = [mode]
+                    lbl = f"{mode} ({slice_label})" if (slice_label and primary) else (mode if primary else "_nolegend_")
+                    alpha.plot(ax=ax_a, label=lbl, color=cmap[i], **kw1)
+                    if primary:
+                        alpha.plot(ax=ax_a, **kw2)
 
-            # ------------------------
-            # Plot chi
-            ax = axs[1, 1]
-            for mode in mode_idx:  # mode index number, mode index
-                # restart the color counter i; n= mode2
-                for i, mode2 in enumerate(mode_idx):
-                    if int(mode2) > int(mode):
-                        chi_element = chi.loc[idx[:, mode], mode2].unstack(1)
-                        chi_element.plot(
-                            ax=ax, label=f"{mode},{mode2}", color=cmap[i], **kw1
-                        )
-                        if primary:
-                            chi_element.plot(ax=ax, **kw2)
+                ax_c = axs[1, 1]
+                for mode in mode_idx:
+                    for i, mode2 in enumerate(mode_idx):
+                        if int(mode2) > int(mode):
+                            chi_element = chi.loc[idx[:, mode], mode2].unstack(1)
+                            lbl = f"{mode},{mode2}" + (f" ({slice_label})" if slice_label else "")
+                            chi_element.plot(
+                                ax=ax_c,
+                                label=lbl if primary else "_nolegend_",
+                                color=cmap[i],
+                                **kw1,
+                            )
+                            if primary:
+                                chi_element.plot(ax=ax_c, **kw2)
 
-        def do_legends():
-            legend_translucent(axs[0][1], leg_kw=dict(fontsize=7, title="Mode"))
-            legend_translucent(axs[1][1], leg_kw=dict(fontsize=7))
+            chiO1 = self.get_chis(
+                variations=slice_vars, swp_variable=swp_variable, numeric=False
+            )
+            chiND = self.get_chis(
+                variations=slice_vars, swp_variable=swp_variable, numeric=True
+            )
 
-        chiO1 = self.get_chis(
-            variations=variations, swp_variable=swp_variable, numeric=False
-        )
-        chiND = self.get_chis(
-            variations=variations, swp_variable=swp_variable, numeric=True
-        )
+            use_ND = not np.any([self.results[k]["fock_trunc"] is None for k in slice_vars])
+            if use_ND:
+                plot_chi_alpha(chiND, True)
+                if first_slice:
+                    legend_translucent(axs[0][1], leg_kw=dict(fontsize=7, title="Mode"))
+                    legend_translucent(axs[1][1], leg_kw=dict(fontsize=7))
+                plot_chi_alpha(chiO1, False)
+            else:
+                plot_chi_alpha(chiO1, True)
+                if first_slice:
+                    legend_translucent(axs[0][1], leg_kw=dict(fontsize=7, title="Mode"))
+                    legend_translucent(axs[1][1], leg_kw=dict(fontsize=7))
 
-        use_ND = not np.any([r["fock_trunc"] == None for k, r in self.results.items()])
-        if use_ND:
-            plot_chi_alpha(chiND, True)
-            do_legends()
-            plot_chi_alpha(chiO1, False)
-        else:
-            plot_chi_alpha(chiO1, True)
-            do_legends()
+            first_slice = False
 
         for ax1 in axs:
             for ax in ax1:
                 ax.set_xlabel(x_label)
 
-        # Wrap up
         fig.tight_layout()
-
         return fig, axs
 
     # Below are functions introduced in v0.8 and newer
