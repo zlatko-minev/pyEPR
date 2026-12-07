@@ -489,8 +489,7 @@ class DistributedAnalysis(object):
         lv = lv.replace("=", ":=,")
         lv = lv.replace(" ", ",")
         lv = lv.replace("'", "")
-        lv = lv.split(",")
-        return lv
+        return lv.split(",") if lv else []  # no design variables
 
     def get_nominal_variation_index(self):
         """

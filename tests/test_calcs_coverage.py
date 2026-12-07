@@ -303,8 +303,8 @@ class TestParseListvariations:
 
     def test_empty_string(self):
         result = self.stub._parse_listvariations("")
-        # empty string → [""] after split
-        assert result == [""]
+        # no design variables → no args; [""] broke the field calculator (#32)
+        assert result == []
 
     def test_single_variable(self):
         result = self.stub._parse_listvariations("Lj='12nH'")

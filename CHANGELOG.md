@@ -15,6 +15,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **`do_EPR_analysis` raised `AttributeError` when `dielectric_surfaces` was a
   list of names**, the form `ProjectInfo` documents. Each name now gets the
   default properties.
+- **Field-calculator calls failed on a design with no variables** (#32).
+  `_parse_listvariations("")` now returns `[]` instead of `[""]`.
 
 ---
 
