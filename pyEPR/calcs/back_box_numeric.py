@@ -231,7 +231,7 @@ def epr_numerical_diagonalization(
     Returns
     -------
     f_ND : numpy.ndarray
-        Dressed mode frequencies in **GHz**.
+        Dressed mode frequencies in **Hz**.
     χ_ND : numpy.ndarray
         Cross-Kerr / anharmonicity matrix in **MHz** (positive = red shift).
     Hs : qutip.Qobj

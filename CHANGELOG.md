@@ -5,6 +5,29 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Bug fixes
+
+- **`hfss_report_f_convergence` did not set the line width** on AEDT 2022 R2
+  and later (#190). AEDT's curve names include the variation, so the names
+  now come from AEDT, and a failure is logged instead of ignored.
+- **`do_EPR_analysis` raised `AttributeError` when `dielectric_surfaces` was a
+  list of names**, the form `ProjectInfo` documents. Each name now gets the
+  default properties.
+- **Field-calculator calls failed on a design with no variables** (#32).
+  `_parse_listvariations("")` now returns `[]` instead of `[""]`.
+
+### Documentation
+
+- `f_ND` from `epr_numerical_diagonalization` and
+  `PyaedtDistributedAnalysis.analyze` is in Hz, not GHz. Fixed in the
+  docstrings and Tutorials 5 and 6.
+- The Key Classes example loads `QuantumAnalysis` from the COM backend only;
+  the gRPC backend has no `data_filename`.
+
+---
+
 ## [1.0.2] — 2026-09-27
 
 NumPy 2 and pandas 3 compatibility fixes.

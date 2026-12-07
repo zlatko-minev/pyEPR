@@ -489,8 +489,7 @@ class DistributedAnalysis(object):
         lv = lv.replace("=", ":=,")
         lv = lv.replace(" ", ",")
         lv = lv.replace("'", "")
-        lv = lv.split(",")
-        return lv
+        return lv.split(",") if lv else []  # no design variables
 
     def get_nominal_variation_index(self):
         """
@@ -1476,9 +1475,10 @@ class DistributedAnalysis(object):
                             [sol, self.get_Qsurface_all(mode, variation, self.U_E)]
                         )
                     else:
-                        for surface, properties in self.pinfo.dissipative[
-                            "dielectric_surfaces"
-                        ].items():
+                        surfaces = self.pinfo.dissipative["dielectric_surfaces"]
+                        if isinstance(surfaces, list):  # names only: default properties
+                            surfaces = dict.fromkeys(surfaces)
+                        for surface, properties in surfaces.items():
                             sol = pd.concat(
                                 [
                                     sol,
@@ -1782,15 +1782,15 @@ class DistributedAnalysis(object):
         )
 
         # Properties of lines
-        curves = [
-            f"{report_name}:re(Mode({i})):Curve1" for i in range(1, 1 + self.n_modes)
-        ]
         # HFSS accepts only one curve per ChangeProperty call (confirmed against PyAEDT)
-        for curve in curves:
+        for i in range(1, 1 + self.n_modes):
             try:
-                set_property(report, "Attributes", curve, "Line Width", 3)
-            except Exception:
-                pass
+                # AEDT names a curve with its variation, e.g. "...:Lj='10nH' [Curve1]"
+                curves = report.GetCurvePropServerName(report_name, f"re(Mode({i}))")
+                for curve in curves:
+                    set_property(report, "Attributes", curve, "Line Width", 3)
+            except Exception as e:
+                logger.warning("Could not set the line width of mode %s: %s", i, e)
         set_property(report, "Scaling", f"{report_name}:AxisY1", "Auto Units", False)
         set_property(report, "Scaling", f"{report_name}:AxisY1", "Units", "g")
         set_property(
