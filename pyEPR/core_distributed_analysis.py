@@ -1782,15 +1782,15 @@ class DistributedAnalysis(object):
         )
 
         # Properties of lines
-        curves = [
-            f"{report_name}:re(Mode({i})):Curve1" for i in range(1, 1 + self.n_modes)
-        ]
         # HFSS accepts only one curve per ChangeProperty call (confirmed against PyAEDT)
-        for curve in curves:
+        for i in range(1, 1 + self.n_modes):
             try:
-                set_property(report, "Attributes", curve, "Line Width", 3)
-            except Exception:
-                pass
+                # AEDT names a curve with its variation, e.g. "...:Lj='10nH' [Curve1]"
+                curves = report.GetCurvePropServerName(report_name, f"re(Mode({i}))")
+                for curve in curves:
+                    set_property(report, "Attributes", curve, "Line Width", 3)
+            except Exception as e:
+                logger.warning("Could not set the line width of mode %s: %s", i, e)
         set_property(report, "Scaling", f"{report_name}:AxisY1", "Auto Units", False)
         set_property(report, "Scaling", f"{report_name}:AxisY1", "Units", "g")
         set_property(

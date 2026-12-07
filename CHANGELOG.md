@@ -5,6 +5,16 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Bug fixes
+
+- **`hfss_report_f_convergence` did not set the line width** on AEDT 2022 R2
+  and later (#190). AEDT's curve names include the variation, so the names
+  now come from AEDT, and a failure is logged instead of ignored.
+
+---
+
 ## [1.0.2] — 2026-09-27
 
 NumPy 2 and pandas 3 compatibility fixes.
