@@ -12,6 +12,9 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **`hfss_report_f_convergence` did not set the line width** on AEDT 2022 R2
   and later (#190). AEDT's curve names include the variation, so the names
   now come from AEDT, and a failure is logged instead of ignored.
+- **`do_EPR_analysis` raised `AttributeError` when `dielectric_surfaces` was a
+  list of names**, the form `ProjectInfo` documents. Each name now gets the
+  default properties.
 
 ---
 

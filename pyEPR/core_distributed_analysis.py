@@ -1476,9 +1476,10 @@ class DistributedAnalysis(object):
                             [sol, self.get_Qsurface_all(mode, variation, self.U_E)]
                         )
                     else:
-                        for surface, properties in self.pinfo.dissipative[
-                            "dielectric_surfaces"
-                        ].items():
+                        surfaces = self.pinfo.dissipative["dielectric_surfaces"]
+                        if isinstance(surfaces, list):  # names only: default properties
+                            surfaces = dict.fromkeys(surfaces)
+                        for surface, properties in surfaces.items():
                             sol = pd.concat(
                                 [
                                     sol,
