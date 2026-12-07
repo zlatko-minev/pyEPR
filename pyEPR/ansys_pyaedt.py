@@ -444,7 +444,7 @@ class PyaedtDistributedAnalysis:
     def analyze(self, cos_trunc: int = 8, fock_trunc: int = 7):
         """Numerically diagonalize via pyEPR's ``epr_numerical_diagonalization``.
 
-        Returns ``(f_ND, chi_ND)`` — dressed frequencies (GHz) and the cross-Kerr /
+        Returns ``(f_ND, chi_ND)`` — dressed frequencies (Hz) and the cross-Kerr /
         anharmonicity matrix (MHz, diagonal = anharmonicity).
         """
         from .calcs.back_box_numeric import epr_numerical_diagonalization

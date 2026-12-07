@@ -29,12 +29,11 @@ All are importable from the top-level ``pyEPR`` namespace:
 
    # COM backend (classic, Windows-only)
    eprd  = epr.DistributedAnalysis(pinfo)
+   epra  = epr.QuantumAnalysis(eprd.data_filename)
 
    # gRPC backend via PyAEDT (cross-platform, no COM)
    # pip install "pyEPR-quantum[pyaedt]"
    eprd  = epr.PyaedtDistributedAnalysis(pinfo, aedt_version="2026.1")
-
-   epra  = epr.QuantumAnalysis(eprd.data_filename)
 
 ``DistributedAnalysis`` and ``QuantumAnalysis`` can also be used with their
 legacy names ``pyEPR_HFSSAnalysis`` and ``pyEPR_Analysis`` (kept for

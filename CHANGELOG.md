@@ -18,6 +18,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **Field-calculator calls failed on a design with no variables** (#32).
   `_parse_listvariations("")` now returns `[]` instead of `[""]`.
 
+### Documentation
+
+- `f_ND` from `epr_numerical_diagonalization` and
+  `PyaedtDistributedAnalysis.analyze` is in Hz, not GHz. Fixed in the
+  docstrings and Tutorials 5 and 6.
+- The Key Classes example loads `QuantumAnalysis` from the COM backend only;
+  the gRPC backend has no `data_filename`.
+
 ---
 
 ## [1.0.2] — 2026-09-27
