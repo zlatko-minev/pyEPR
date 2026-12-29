@@ -368,6 +368,7 @@ class QuantumAnalysis(object):
         variation: str = "0",
         Qm_coupling: Optional[Any] = None,
         dissipatives: Optional[Mapping[str, Sequence[float]]] = None,
+        energies: Optional[Mapping[int, Mapping[str, float]]] = None,
         ansys_energies: Optional[Mapping[int, Mapping[str, float]]] = None,
         sols: Optional[Mapping[int, Mapping[str, float]]] = None,
         mesh=None,
@@ -427,22 +428,40 @@ class QuantumAnalysis(object):
         dissipatives : mapping, optional
             Extra per-mode loss columns stored into ``sols``, e.g.
             ``{"p_surf_1": [...], "Q_surf_1": [...]}``.
+        energies : mapping, optional
+            Per-mode total energy dictionaries ``{mode_idx: {"U_H": ...,
+            "U_E": ..., "U_tot_cap": ..., "U_tot_ind": ..., "U_norm": ...}}``
+            used by ``renorm_pj`` energy-based participation rescaling.
+            By default (``renorm_pj=2``), pyEPR rescales participations above
+            ``0.15`` using the solver's total energies.  When ``energies`` is
+            not supplied, ``from_arrays`` fills in unit-ratio defaults so that
+            the rescaling factor is ``1.0`` (skipping rescaling) and logs an
+            informational message when ``renorm_pj`` is enabled.
+        ansys_energies : mapping, optional
+            Backwards-compatible alias for ``energies``.  Cannot be passed
+            together with ``energies``.
+        sols : mapping, optional
+            Per-mode scalar observables stored into ``results[var]["sols"]``.
+            Note: passing ``U_H`` and ``U_E`` through ``sols`` has **no
+            effect** on ``renorm_pj`` participation rescaling — pass
+            ``energies`` instead.
         renorm_pj : bool or int or None, optional
             Override ``config.epr.renorm_pj`` (for example ``False`` when
-            exact pre-normalized participations are supplied).
+            exact pre-normalized participations are supplied and no energy
+            rescaling is desired).
         do_print_info : bool, optional
             Print variation summary table.  Default ``False``.
         data_filename : str or path-like, optional
-            If supplied, persists the constructed archive in pickle/HDF5
-            standard format via :func:`pickle.dump`.
+            If supplied, persists the constructed archive via
+            :func:`pickle.dump`.
         variations_data : mapping, optional
             Optional ``{variation_label: spec_dict}`` mapping for building a
             multi-variation sweep in one call.  Each ``spec_dict`` may specify
             ``freqs_GHz``, ``Ljs_H``, ``p_signed`` and optionally ``Qs``,
             ``Cjs_F``, ``p_cap``, ``variables``, ``Qm_coupling``,
-            ``dissipatives``, ``ansys_energies``, ``sols``, ``mesh``,
-            ``convergence``, ``convergence_f_pass``.  Missing keys fall back
-            to top-level arguments.
+            ``dissipatives``, ``energies`` (or alias ``ansys_energies``),
+            ``sols``, ``mesh``, ``convergence``, ``convergence_f_pass``.
+            Missing keys fall back to top-level arguments.
 
         Returns
         -------
@@ -451,6 +470,13 @@ class QuantumAnalysis(object):
             ``analyze_all_variations``, ``get_frequencies``, ``get_chis``,
             and ``plot_hamiltonian_results``.
         """
+        if energies is not None and ansys_energies is not None:
+            raise ValueError(
+                "Pass either 'energies' or its alias 'ansys_energies', not both."
+            )
+        top_energies = energies if energies is not None else ansys_energies
+        eff_renorm_pj = config.epr.renorm_pj if renorm_pj is None else renorm_pj
+
         if variations_data is None:
             if freqs_GHz is None or Ljs_H is None or p_signed is None:
                 raise ValueError(
@@ -472,7 +498,7 @@ class QuantumAnalysis(object):
                             "variables": variables,
                             "Qm_coupling": Qm_coupling,
                             "dissipatives": dissipatives,
-                            "ansys_energies": ansys_energies,
+                            "energies": top_energies,
                             "sols": sols,
                             "mesh": mesh,
                             "convergence": convergence,
@@ -592,8 +618,23 @@ class QuantumAnalysis(object):
 
             qm_raw = spec.get("Qm_coupling", Qm_coupling)
             diss_raw = spec.get("dissipatives", dissipatives) or {}
-            energies_raw = spec.get("ansys_energies", ansys_energies) or {}
+            spec_has_e = "energies" in spec and spec["energies"] is not None
+            spec_has_ae = (
+                "ansys_energies" in spec and spec["ansys_energies"] is not None
+            )
+            if spec_has_e and spec_has_ae:
+                raise ValueError(
+                    f"Variation {var_key!r}: pass either 'energies' or "
+                    "'ansys_energies', not both."
+                )
+            if spec_has_e:
+                energies_raw = spec["energies"]
+            elif spec_has_ae:
+                energies_raw = spec["ansys_energies"]
+            else:
+                energies_raw = top_energies or {}
             sols_raw = spec.get("sols", sols) or {}
+            missing_energy_modes: List[int] = []
 
             Om = OrderedDict()
             Pm = OrderedDict()
@@ -642,6 +683,7 @@ class QuantumAnalysis(object):
                     u_h = float(energies_out[m].get("U_H", max(1.0 - float(np.sum(pm_abs[m])), 0.0)))
                     u_e = float(energies_out[m].get("U_E", max(1.0 - float(np.sum(pcap_abs[m])), 0.0)))
                 else:
+                    missing_energy_modes.append(m)
                     u_h = float(max(1.0 - float(np.sum(pm_abs[m])), 0.0))
                     u_e = float(max(1.0 - float(np.sum(pcap_abs[m])), 0.0))
                     energies_out[m] = {
@@ -659,6 +701,19 @@ class QuantumAnalysis(object):
                     arr_d = np.asarray(dv, dtype=np.float64).ravel()
                     sol_dict[str(dk)] = float(arr_d[m])
                 SOL[m] = pd.Series(sol_dict, dtype="float64")
+
+            if missing_energy_modes and eff_renorm_pj:
+                logger.info(
+                    "QuantumAnalysis.from_arrays: no `energies` provided for "
+                    "variation %r (modes %s); filling unit-ratio defaults so "
+                    "renorm_pj=%r participation rescaling is a no-op. Pass "
+                    "`energies` to enable energy-based rescaling (passing "
+                    "U_H/U_E via `sols` does not affect rescaling), or pass "
+                    "`renorm_pj=False` to disable it explicitly.",
+                    var_key,
+                    missing_energy_modes,
+                    eff_renorm_pj,
+                )
 
             vars_spec = spec.get("variables", variables) or {}
             hfss_vars = pd.Series(
@@ -1009,8 +1064,8 @@ class QuantumAnalysis(object):
             # Pm_cap = Pm_cap.mul(Pm_cap_norm, axis=0)
 
         else:
-            Pm_norm = 1
-            Pm_cap_norm = 1
+            Pm_norm = pd.Series(1.0, index=Pm.index, dtype="float64")
+            Pm_cap_norm = pd.Series(1.0, index=Pm_cap.index, dtype="float64")
             idx = None
             idx_cap = None
             if print_:
