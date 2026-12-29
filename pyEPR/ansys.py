@@ -42,14 +42,15 @@ from .solution_types import normalize as _normalize_solution_type
 try:
     import pythoncom
 except (ImportError, ModuleNotFoundError):
-    pass  # raise NameError ("pythoncom module not installed. Please install.")
+    pythoncom = None
 
 try:
     # TODO: Replace `win32com` with Linux compatible package.
     # See Ansys python files in IronPython internal.
     from win32com.client import CDispatch, Dispatch
 except (ImportError, ModuleNotFoundError):
-    pass  # raise NameError ("win32com module not installed. Please install.")
+    CDispatch = None
+    Dispatch = None
 
 try:
     from pint import UnitRegistry
@@ -259,6 +260,9 @@ def release():
         fn()
     time.sleep(0.1)
 
+    if pythoncom is None:
+        return
+
     # Note that _GetInterfaceCount is a member
     refcount = pythoncom._GetInterfaceCount()  # pylint: disable=no-member
 
@@ -273,7 +277,7 @@ class COMWrapper(object):
 
     def release(self):
         for k, v in self.__dict__.items():
-            if isinstance(v, CDispatch):
+            if CDispatch is not None and isinstance(v, CDispatch):
                 setattr(self, k, None)
 
 

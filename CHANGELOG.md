@@ -9,6 +9,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### New features
 
+- **Solver-neutral `QuantumAnalysis.from_arrays` entry point.**
+  Allows any electromagnetic backend (e.g. AWS Palace, `scikit-fem`, ElmerFEM,
+  or analytic circuit models) to hand bare eigenmode frequencies, junction
+  inductances, signed participations, and optional per-mode `energies`
+  directly to `QuantumAnalysis` without an Ansys session or on-disk pickle
+  files. When `energies` is omitted while `renorm_pj` is enabled, unit-ratio
+  defaults are used (so rescaling is a no-op) and an informational message is
+  logged. Also adds the optional `com` extra (`pywin32` on Windows).
 - **PyAEDT backend: `student_version` option.**
   `PyaedtDistributedAnalysis(..., student_version=True)` connects to an AEDT
   Student Edition install. The flag was previously hard-coded to `False`, so
@@ -20,6 +28,15 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Bug fixes
 
+- **`QuantumAnalysis.analyze_variation` with `renorm_pj=False` raised
+  `TypeError: 'int' object is not subscriptable`.**
+  `_get_participation_normalized` returned scalar `1` instead of a
+  `pandas.Series` for `Pm_norm` and `Pm_cap_norm`, which failed when indexed
+  by `modes`. It now returns unit-valued `pandas.Series` indexed by mode.
+- **Guarded optional Windows COM imports in `pyEPR.ansys`.**
+  `COMWrapper.release()` and the `atexit` `ansys.release()` handler no longer
+  raise `NameError` when `pywin32` (`pythoncom` / `CDispatch`) is not
+  installed.
 - **`QuantumAnalysis.get_epr_base_matrices`: `n_zpf` now uses capacitive
   participation `PJ_cap`.** Previously it passed the inductive participation
   matrix `PJ` to `CalcsBasic.epr_cap_to_nzpf`, overestimating junction charge
