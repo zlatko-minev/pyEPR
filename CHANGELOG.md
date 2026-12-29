@@ -5,6 +5,23 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Bug fixes
+
+- **`plot_hamiltonian_results` and `vs_variations` dropped variations or raised
+  `KeyError` on multi-variable sweeps** (#56). `vs_variations` now raises a
+  `ValueError` suggesting `fixed_variables` when a sweep variable has duplicate
+  values (instead of silently overwriting points), performs unit-aware Pint
+  comparisons and base-SI conversion for mixed-unit sweeps, and accepts
+  `fixed_variables` to select a 1D slice. `plot_hamiltonian_results` groups
+  secondary swept variables automatically while forwarding `variations` to
+  `get_quality_factors` (fixing `KeyError` when passing both `variations` and a
+  non-default `swp_variable`). `get_participations` also now forwards
+  `variations` and `fixed_variables`.
+
+---
+
 ## [1.1.0] — 2026-12-29
 
 Solver-neutral `QuantumAnalysis.from_arrays`, AEDT Student Edition support, and
