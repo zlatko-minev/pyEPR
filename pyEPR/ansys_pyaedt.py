@@ -201,6 +201,19 @@ class _GrpcFieldCalc:
             o.CalcOp("Integrate")
         return self._evaluate(build)
 
+    def energy_magnetic(self, obj: str = "AllObjects") -> float:
+        """Raw magnetic integral ``Re∫ H·μ·H* dV`` (= 4·U_H) over ``obj``, over gRPC."""
+        def build(o):
+            o.EnterQty("H")
+            o.ClcMaterial("Permeability (mu)", "mult")
+            o.EnterQty("H")
+            o.CalcOp("Conj")
+            o.CalcOp("Dot")
+            o.CalcOp("Real")
+            o.EnterVol(obj)
+            o.CalcOp("Integrate")
+        return self._evaluate(build)
+
     def line_voltage(self, line: str) -> float:
         """Signed peak line voltage ``sign(Re)·√(Re²+Im²)`` along ``line``, over gRPC."""
         def part(p):
@@ -297,6 +310,10 @@ class PyaedtDistributedAnalysis:
         self.Ljs: Optional[np.ndarray] = None
         self.PJ: Optional[np.ndarray] = None
         self.SJ: Optional[np.ndarray] = None
+        self.PJ_cap: Optional[np.ndarray] = None
+        self.Cjs: Optional[np.ndarray] = None
+        self.Qs: Optional[np.ndarray] = None
+        self.energies: Dict[int, Dict[str, float]] = {}
         self.results: Dict = {}
 
     # ---- connection --------------------------------------------------------
@@ -370,8 +387,12 @@ class PyaedtDistributedAnalysis:
             raise ValueError("junction needs 'Lj_variable' or 'Lj_henries'")
         return _parse_henries(self._hfss.odesign.GetVariableValue(var))
 
-    def _eigenfrequencies(self, setup_solution: str, variation: str = "") -> np.ndarray:
-        """Eigenmode frequencies (GHz) via ExportEigenmodes on the gRPC Solutions module."""
+    def _eigenmodes(self, setup_solution: str, variation: str = ""):
+        """Eigenmode frequencies (GHz) and Qs via ExportEigenmodes over gRPC.
+
+        Q is infinite when HFSS did not save it (a lossless model), and otherwise
+        ``f / (2 Im f)``, as in :meth:`pyEPR.ansys.HfssEMDesignSolutions.eigenmodes`.
+        """
         fd, path = tempfile.mkstemp(suffix=".txt", prefix="pyaedt_eig_")
         os.close(fd)
         try:
@@ -380,7 +401,12 @@ class PyaedtDistributedAnalysis:
             data = np.genfromtxt(path, dtype="str")
             if data.ndim == 1:
                 data = np.array([data])
-            return np.array([float(row[1]) for row in data])   # column 1 = GHz
+            freqs = np.array([float(row[1]) for row in data])   # column 1 = GHz
+            Qs = np.full(len(freqs), np.inf)
+            if data.shape[1] == 6:                               # Q was saved
+                kappa = np.array([2 * float(row[3]) for row in data])
+                Qs = np.divide(freqs, kappa, out=Qs, where=kappa != 0)
+            return freqs, Qs
         finally:
             try:
                 os.remove(path)
@@ -390,30 +416,35 @@ class PyaedtDistributedAnalysis:
     def do_EPR_analysis(self, variation: str = "", modes: Optional[List[int]] = None):
         """Extract ``p_mj``, signs, frequencies and ``L_j`` for every mode — pure gRPC.
 
-        Populates ``self.freqs_GHz``, ``self.Ljs``, ``self.PJ`` (M×J), ``self.SJ``
-        (M×J). Returns ``self``.
+        Populates ``self.freqs_GHz``, ``self.Qs``, ``self.Ljs``, ``self.Cjs``,
+        ``self.PJ`` and ``self.PJ_cap`` (M×J, before rescaling), ``self.SJ`` (M×J)
+        and ``self.energies`` (the total energies of each mode). Returns ``self``.
         """
         if self._hfss is None:
             self.connect()
         setup_solution = f"{self.pinfo.setup_name} : LastAdaptive"
         fc = _GrpcFieldCalc(self._hfss, setup_solution)
 
-        freqs = self._eigenfrequencies(setup_solution, variation)
+        freqs, Qs = self._eigenmodes(setup_solution, variation)
         if modes is None:
             modes = list(range(len(freqs)))
-        freqs = freqs[modes]
+        freqs, Qs = freqs[modes], Qs[modes]
         M = len(modes)
 
         jnames = self.junction_names
         J = len(jnames)
         jdicts = [self.pinfo.junctions[n] for n in jnames]
         Ljs = np.array([self._resolve_Lj(jd) for jd in jdicts]) if J else np.array([])
+        Cjs = np.array([float(jd.get("Cj_farads", 0.0) or 0.0) for jd in jdicts])
 
         PJ = np.zeros((M, J))
+        PJ_cap = np.zeros((M, J))
+        energies: Dict[int, Dict[str, float]] = {}
         SJ = np.ones((M, J), dtype=int)
 
         for mi, mode in enumerate(modes):
             fc.set_mode(mode)                          # EditSources normalization (gRPC)
+            U_H_raw = fc.energy_magnetic("AllObjects")
             U_E_raw = fc.energy_electric("AllObjects")
             Ucaps, Vs = [], []
             for jd in jdicts:
@@ -430,7 +461,20 @@ class PyaedtDistributedAnalysis:
                 PJ[mi, ji] = p
                 SJ[mi, ji] = s
 
+            # Total energies, as in DistributedAnalysis.calc_p_junction.
+            U_tot_cap = U_E_raw / 2.0 + sum(Ucaps)
+            U_tot_ind = U_H_raw / 2.0 + PJ[mi].sum() * U_tot_cap
+            PJ_cap[mi] = np.array(Ucaps) / U_tot_cap
+            energies[mi] = {
+                "U_H": U_H_raw / 2.0,
+                "U_E": U_E_raw / 2.0,
+                "U_tot_ind": U_tot_ind,
+                "U_tot_cap": U_tot_cap,
+                "U_norm": U_tot_cap,
+            }
+
         self.freqs_GHz, self.Ljs, self.PJ, self.SJ = freqs, Ljs, PJ, SJ
+        self.Qs, self.Cjs, self.PJ_cap, self.energies = Qs, Cjs, PJ_cap, energies
         self.results = {
             "freqs_hfss_GHz": freqs, "Ljs": Ljs, "Pm": PJ, "Sm": SJ,
             "junctions": jnames, "modes": modes,
@@ -438,17 +482,26 @@ class PyaedtDistributedAnalysis:
         return self
 
     # ---- hand off to pyEPR's physics --------------------------------------
-    def epr_zpf(self) -> np.ndarray:
-        """Reduced zero-point flux ``ϕ_zpf`` (M×J) via pyEPR's ``epr_to_zpf``."""
-        from .calcs.basic import CalcsBasic
+    def to_quantum_analysis(self, do_print_info: bool = False, **kwargs):
+        """The results as a :class:`pyEPR.QuantumAnalysis`.
+
+        It includes the total energies, so participations are rescaled exactly as
+        on the COM path (``config.epr.renorm_pj``). Extra keyword arguments go to
+        :meth:`pyEPR.QuantumAnalysis.from_arrays`.
+        """
+        from .core_quantum_analysis import QuantumAnalysis
 
         if self.PJ is None:
             raise RuntimeError("call do_EPR_analysis() first")
-        H = 6.62607015e-34
-        PHI0_RED = 3.29105976e-16
-        EJ_GHz = np.array([(PHI0_RED ** 2 / (Lj * H)) / 1e9 for Lj in self.Ljs])
-        return CalcsBasic.epr_to_zpf(
-            self.PJ, self.SJ, np.diag(self.freqs_GHz), np.diag(EJ_GHz))
+        return QuantumAnalysis.from_arrays(
+            self.freqs_GHz, self.Ljs, self.PJ * self.SJ, Qs=self.Qs, Cjs_F=self.Cjs,
+            p_cap=self.PJ_cap, junction_names=self.junction_names,
+            energies=self.energies, do_print_info=do_print_info, **kwargs)
+
+    def epr_zpf(self) -> np.ndarray:
+        """Reduced zero-point flux ``ϕ_zpf`` (M×J), after the same rescaling of the
+        participations as on the COM path (see :meth:`to_quantum_analysis`)."""
+        return self.to_quantum_analysis().get_epr_base_matrices("0")[4]
 
     def analyze(self, cos_trunc: int = 8, fock_trunc: int = 7):
         """Numerically diagonalize via pyEPR's ``epr_numerical_diagonalization``.
