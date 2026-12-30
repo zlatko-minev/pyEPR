@@ -164,7 +164,7 @@ python -c "import pyEPR; print(pyEPR.__version__)"
 python -c "
 from pyEPR.solution_types import normalize, DRIVEN_MODAL_NAMES
 from pyEPR import ProjectInfo, QuantumAnalysis
-from pyEPR.calcs.transmon import transmon_get_spectrum_charge_basis
+from pyEPR.calcs.transmon import CalcsTransmon
 print('All imports OK')
 "
 ```

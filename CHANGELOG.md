@@ -5,7 +5,10 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [Unreleased]
+## [1.1.0] — 2026-12-29
+
+Solver-neutral `QuantumAnalysis.from_arrays`, AEDT Student Edition support, and
+bug fixes.
 
 ### New features
 
@@ -53,12 +56,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
   rows (`PJ_cap[modes, :]`) instead of columns (`PJ_cap[:, junctions]`), and
   full-cosine diagonalization runs when `use_full_cos=True` and
   `cos_trunc=None` (provided `fock_trunc` is set).
-- **`QuantumAnalysis.get_variation_str`:** replaced `variation is int` with
+- **`QuantumAnalysis.print_variation`:** replaced `variation is int` with
   `isinstance(variation, int)` so integer variation indices are converted to
   strings.
-- **`DistributedAnalysis.calc_current`:** cached `v_calc_real.evaluate(lv=lv)`
+- **`DistributedAnalysis.calc_current_using_line_voltage`:** cached `v_calc_real.evaluate(lv=lv)`
   so the real voltage line integral is evaluated once instead of twice.
-- **`Convert.available_units`:** added the missing comma between `"Wb"` and
+- **`Convert` SI units:** added the missing comma between `"Wb"` and
   `"J"` (previously concatenated into `"WbJ"`).
 - **`hfss_report_f_convergence` did not set the line width** on AEDT 2022 R2
   and later (#190). AEDT's curve names include the variation, so the names
@@ -76,6 +79,8 @@ Versions follow [Semantic Versioning](https://semver.org/).
   docstrings and Tutorials 5 and 6.
 - The Key Classes example loads `QuantumAnalysis` from the COM backend only;
   the gRPC backend has no `data_filename`.
+- The Key Classes page imported a transmon function that does not exist; it now
+  imports `CalcsTransmon`.
 
 ---
 

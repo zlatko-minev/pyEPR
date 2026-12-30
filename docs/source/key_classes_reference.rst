@@ -167,7 +167,7 @@ calcs subpackage
    * - ``calcs.hamiltonian``
      - Hamiltonian matrix construction and manipulation
    * - ``calcs.transmon``
-     - Analytic transmon formulas (charge-basis diagonalization)
+     - Analytic transmon formulas (dispersive shifts, charge dispersion)
    * - ``calcs.back_box_numeric``
      - Numerical black-box diagonalization (EPR numerical method)
 
@@ -176,5 +176,5 @@ directly for custom calculations:
 
 .. code-block:: python
 
-   from pyEPR.calcs.transmon import transmon_get_spectrum_charge_basis
+   from pyEPR.calcs.transmon import CalcsTransmon
    from pyEPR.calcs.convert import Convert
