@@ -19,6 +19,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### New features
 
+- **AWS Palace backend** (by @midhatn). `from_palace_output` and
+  `PalaceDistributedAnalysis` read a Palace eigenmode run, including adaptive
+  mesh refinement, into `QuantumAnalysis`, so EPR analysis works without an
+  Ansys license. Every lumped port with `L > 0` counts as a junction; use
+  `junctions=` if some are linear inductors. See the Palace page in the docs and
+  Tutorial 8.
+
 - **`PyaedtDistributedAnalysis.to_quantum_analysis()`** returns a
   `QuantumAnalysis`, with sweeps, reports and plots, from a gRPC extraction. The
   class also has `energies`, `Qs`, `Cjs` and `PJ_cap` now.

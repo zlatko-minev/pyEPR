@@ -204,6 +204,7 @@ from .core import (
 # PyAEDT-based HFSS interface (modern alternative to the COM `ansys` module).
 # Imports PyAEDT/pywin32 lazily, so this never hard-requires them at import time.
 from .ansys_pyaedt import PyaedtDistributedAnalysis
+from .palace import PalaceDistributedAnalysis, from_palace_output
 
 __all__ = [
     "logger",
@@ -216,6 +217,8 @@ __all__ = [
     "DistributedAnalysis",
     "QuantumAnalysis",
     "PyaedtDistributedAnalysis",
+    "PalaceDistributedAnalysis",
+    "from_palace_output",
     "parse_units",
     "parse_units_user",
     "parse_entry",
