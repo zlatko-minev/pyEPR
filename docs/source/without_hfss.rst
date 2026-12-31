@@ -58,10 +58,10 @@ Bring your own participation ratios
 
 If you have eigenfrequencies and participation ratios from another source
 (a different FEM solver, an analytic calculation, or a circuit model), you
-can feed them directly into ``QuantumAnalysis`` by constructing the
-``HamiltonianResultsContainer`` that it expects.
+can pass them to :meth:`pyEPR.QuantumAnalysis.from_arrays` (pyEPR 1.1.0 or
+newer). No file or Ansys session is needed.
 
-The key quantities pyEPR needs are:
+The main arguments are:
 
 .. list-table::
    :widths: 30 70
@@ -69,18 +69,16 @@ The key quantities pyEPR needs are:
 
    * - Quantity
      - Description
-   * - ``freqs_hfss_GHz``
-     - Eigenfrequencies in GHz (one per mode)
-   * - ``Qs``
-     - Quality factors (use ``np.inf`` if not computing dissipation)
-   * - ``Ljs``
+   * - ``freqs_GHz``
+     - Linearized eigenfrequencies in GHz (one per mode)
+   * - ``Ljs_H``
      - Junction inductances in Henries (one per junction)
-   * - ``Cjs``
-     - Junction capacitances in Farads (one per junction; use ``0`` if unknown)
-   * - ``p_mj``
-     - DataFrame of inductive participation ratios: rows = modes, columns = junctions
-   * - ``sign_mj``
-     - DataFrame of participation signs ±1 (same shape as ``p_mj``)
+   * - ``p_signed``
+     - Inductive participation ratios times their sign ±1: rows = modes, columns = junctions
+   * - ``Qs``, ``Cjs_F``
+     - Optional quality factors (default ``np.inf``) and junction capacitances in Farads (default ``0``)
+   * - ``energies``
+     - Optional total field energies per mode, used to rescale the participations as for HFSS
 
 Below is a minimal worked example for a single transmon qubit coupled to a
 readout cavity:
@@ -88,60 +86,25 @@ readout cavity:
 .. code-block:: python
 
    import numpy as np
-   import pandas as pd
    import pyEPR as epr
-   from pyEPR.core_quantum_analysis import QuantumAnalysis, HamiltonianResultsContainer
 
-   # ── Device parameters ────────────────────────────────────────────────────
-   modes     = ['qubit', 'cavity']
-   junctions = ['jj']
-
-   freqs_GHz = np.array([5.0,  7.2])   # GHz
-   Qs        = np.array([1e6,  1e4])   # quality factors
-
-   Lj_H = 10e-9   # 10 nH junction inductance
-   Cj_F = 2e-15   # 2 fF junction capacitance
-
-   # Participation ratios (rows=modes, cols=junctions)
-   # Qubit is nearly all junction; cavity has tiny participation
-   p_mj = pd.DataFrame(
-       [[0.95],
-        [0.02]],
-       index=modes, columns=junctions,
+   qa = epr.QuantumAnalysis.from_arrays(
+       freqs_GHz=[5.0, 7.2],         # qubit, cavity
+       Ljs_H=[10e-9],                # one junction, 10 nH
+       p_signed=[[0.95], [0.02]],    # rows = modes, columns = junctions
+       renorm_pj=False,              # use the participations as given
    )
-   sign_mj = pd.DataFrame(
-       [[+1],
-        [+1]],
-       index=modes, columns=junctions,
-   )
+   res = qa.analyze_variation("0", cos_trunc=8, fock_trunc=10)
 
-   # ── Build the results container ───────────────────────────────────────────
-   # HamiltonianResultsContainer is an OrderedDict keyed by "variation" label.
-   # A single variation (no parametric sweep) uses key '0'.
-   results = HamiltonianResultsContainer()
-   results['0'] = {
-       'freqs_hfss_GHz': pd.Series(freqs_GHz, index=modes),
-       'Qs':             pd.Series(Qs,         index=modes),
-       'Ljs':            pd.Series([Lj_H],     index=junctions),
-       'Cjs':            pd.Series([Cj_F],     index=junctions),
-       'p_mj':           p_mj,
-       'sign_mj':        sign_mj,
-   }
+   print(np.real(res["f_ND"]))     # dressed frequencies (MHz)
+   print(np.real(res["chi_ND"]))   # diagonal = anharmonicity, off-diagonal = cross-Kerr (MHz)
 
-   # ── Save and reload via QuantumAnalysis ───────────────────────────────────
-   import tempfile, os
-   tmp = tempfile.mktemp(suffix='.hdf5')
-   results.save(tmp)
-
-   epra = QuantumAnalysis(tmp)
-   epra.analyze_all_variations(cos_trunc=8, fock_trunc=7)
-   epra.report_results(numeric=True)
-
-   os.unlink(tmp)   # clean up temp file
+`Tutorial 6 <_tutorial_notebooks/Tutorial 6. EPR without HFSS — purely numerical workflow.html>`__
+walks through the same call.
 
 .. note::
 
-   The sign convention for ``sign_mj`` follows the current orientation of the
+   The sign convention for ``p_signed`` follows the current orientation of the
    polyline defined in HFSS.  For custom data, a consistent choice of ``+1``
    is fine unless you need to track relative phase between junctions.
 
@@ -157,9 +120,8 @@ Below is the current status of integrations beyond Ansys HFSS.
 
 **PyAEDT** (`github.com/ansys/pyaedt <https://github.com/ansys/pyaedt>`_)
    Ansys's official cross-platform Python scripting library for AEDT.
-   PyAEDT can drive HFSS simulations on Windows, and in principle the field
-   results it extracts can be passed into pyEPR's quantum analysis layer.
-   Direct integration is not yet packaged; contributions welcome.
+   pyEPR can extract participations through it over gRPC, without COM. See
+   :ref:`pyaedt-backend`.
 
 **Palace** (`github.com/awslabs/palace <https://github.com/awslabs/palace>`_)
    AWS open-source, GPU-accelerated FEM solver with an eigenmode solver.
@@ -174,8 +136,8 @@ Below is the current status of integrations beyond Ansys HFSS.
 
 **Custom / analytic**
    For simple geometries (e.g. lumped transmon estimates), you can compute
-   participation ratios analytically and plug them directly into
-   ``HamiltonianResultsContainer`` as shown in :ref:`bring-your-own-data`.
+   participation ratios analytically and pass them to
+   ``QuantumAnalysis.from_arrays`` as shown in :ref:`bring-your-own-data`.
 
 .. tip::
 
