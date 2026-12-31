@@ -15,6 +15,7 @@ Designed to run on Linux/macOS/Windows with no optional dependencies.
 import os
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pyEPR.ansys_pyaedt import (
@@ -222,3 +223,139 @@ def test_live_pmj_matches_golden():
 
     # qubit mode is the one with participation near unity
     assert eprd.PJ.max() == pytest.approx(0.9755, abs=2e-3)
+
+
+# ── gRPC results equal the COM path's, for the same fields ──────────────────
+
+class _FakeAedt:
+    """An HFSS app with two solved modes, driven only through the calls that
+    PyaedtDistributedAnalysis makes."""
+
+    def __init__(self, tmp_path, with_q=True):
+        self.working_directory = str(tmp_path)
+        self.with_q = with_q
+        self.mode = None
+        self.stack = []
+        self.ofieldsreporter = self.solutions = self.odesign = self
+
+    # values per mode: raw ∫E·ε·E*, raw ∫H·μ·H*, complex line voltage per junction
+    FREQS = (4.8, 7.1)
+    KAPPA = (4.8e-3, 7.1e-4)
+    E_RAW = (4.2e-23, 3.9e-23)
+    H_RAW = (0.6e-23, 3.7e-23)
+    V = ({"l1": -1.9e-5 + 1e-7j, "l2": 5e-6 + 0j}, {"l1": 2e-6 + 0j, "l2": 4e-6 + 0j})
+
+    def GetModule(self, name):
+        assert name == "Solutions"
+        return self
+
+    def EditSources(self, args):
+        self.mode = args[1][3].index("1")
+
+    def ExportEigenmodes(self, setup, variation, path):
+        with open(path, "w") as fh:
+            for i, (f, k) in enumerate(zip(self.FREQS, self.KAPPA), 1):
+                fh.write(f"{i} {f} +j {k / 2} GHz {f / k}\n" if self.with_q else f"{i} {f} GHz\n")
+
+    def CalcStack(self, op):
+        self.stack = []
+
+    def __getattr__(self, name):
+        if name not in ("EnterQty", "ClcMaterial", "CalcOp", "EnterVol", "EnterLine"):
+            raise AttributeError(name)
+        return lambda *args: self.stack.append((name, *args))
+
+    def CalculatorWrite(self, path, solution, phase):
+        s = self.stack
+        energy = lambda field, material: [  # noqa: E731
+            ("EnterQty", field), ("ClcMaterial", material, "mult"), ("EnterQty", field),
+            ("CalcOp", "Conj"), ("CalcOp", "Dot"), ("CalcOp", "Real"),
+            ("EnterVol", "AllObjects"), ("CalcOp", "Integrate"),
+        ]
+        if s == energy("E", "Permittivity (epsi)"):
+            value = self.E_RAW[self.mode]
+        elif s == energy("H", "Permeability (mu)"):
+            value = self.H_RAW[self.mode]
+        else:
+            volts = self.V[self.mode][s[2][1]]
+            value = volts.real if s[1] == ("CalcOp", "Real") else volts.imag
+        with open(path, "w") as fh:
+            fh.write(f"header\n{value!r}\n")
+
+
+JUNCTIONS = {
+    "j1": {"line": "l1", "Lj_henries": 12.9e-9, "Cj_farads": 2e-15},
+    "j2": {"line": "l2", "Lj_henries": 9.1e-9, "Cj_farads": 0.0},
+}
+
+
+def _grpc(tmp_path, **kwargs):
+    pinfo = SimpleNamespace(junctions=JUNCTIONS, setup_name="Setup")
+    eprd = PyaedtDistributedAnalysis(pinfo)
+    eprd._hfss = _FakeAedt(tmp_path, **kwargs)
+    return eprd.do_EPR_analysis()
+
+
+def _com_mode(mode):
+    """What DistributedAnalysis computes from the same energies and voltages."""
+    from pyEPR import DistributedAnalysis
+
+    omega = 2 * np.pi * _FakeAedt.FREQS[mode] * 1e9
+
+    def current(variation, line, Lj, Cj):
+        v = _FakeAedt.V[mode][line]
+        volts = np.sign(v.real) * abs(v)
+        return volts / (omega * Lj), volts, None
+
+    stub = SimpleNamespace(
+        pinfo=SimpleNamespace(
+            junctions=JUNCTIONS, options=SimpleNamespace(method_calc_P_mj="line_voltage")
+        ),
+        calc_current_using_line_voltage=current,
+    )
+    Ljs = {k: j["Lj_henries"] for k, j in JUNCTIONS.items()}
+    Cjs = {k: j["Cj_farads"] for k, j in JUNCTIONS.items()}
+    return DistributedAnalysis.calc_p_junction(
+        stub, "0", _FakeAedt.H_RAW[mode] / 2, _FakeAedt.E_RAW[mode] / 2, Ljs, Cjs
+    )
+
+
+def test_grpc_participations_and_energies_match_com(tmp_path):
+    eprd = _grpc(tmp_path)
+    for mode in range(2):
+        Pj, Sj, PCj, _, _, energies = _com_mode(mode)
+        np.testing.assert_allclose(eprd.PJ[mode], Pj, rtol=1e-12)
+        np.testing.assert_allclose(eprd.PJ_cap[mode], PCj, rtol=1e-12)
+        np.testing.assert_array_equal(eprd.SJ[mode], Sj)
+        for key, value in eprd.energies[mode].items():
+            assert value == pytest.approx(energies[key], rel=1e-12), key
+
+
+def test_grpc_rescales_participations_as_com_does(tmp_path):
+    eprd = _grpc(tmp_path)
+    qa = eprd.to_quantum_analysis()
+    PJ = qa.get_epr_base_matrices("0")[0]
+    # Default renorm_pj=2: a participation above 0.15 is scaled so that the mode's
+    # total agrees with the magnetic field energy; smaller ones stay as they are.
+    for mode in range(2):
+        e = _com_mode(mode)[5]
+        mean = (e["U_tot_cap"] + e["U_tot_ind"]) / 2
+        scale = (mean - e["U_H"]) / mean / eprd.PJ[mode].sum()
+        expected = np.where(eprd.PJ[mode] > 0.15, eprd.PJ[mode] * scale, eprd.PJ[mode])
+        np.testing.assert_allclose(PJ[mode], expected, rtol=1e-12)
+    assert abs(PJ[0, 0] / eprd.PJ[0, 0] - 1) > 1e-3  # the case does rescale
+
+
+def test_analyze_agrees_with_quantum_analysis(tmp_path):
+    eprd = _grpc(tmp_path)
+    f_nd, chi = eprd.analyze(cos_trunc=6, fock_trunc=6)
+    qa = eprd.to_quantum_analysis()
+    qa.analyze_variation("0", cos_trunc=6, fock_trunc=6, print_result=False)
+    np.testing.assert_allclose(chi, qa.results["0"]["chi_ND"], rtol=1e-9)
+    np.testing.assert_allclose(np.array(f_nd) * 1e-6, qa.results["0"]["f_ND"], rtol=1e-12)
+
+
+@pytest.mark.parametrize("with_q", [True, False])
+def test_grpc_quality_factors(tmp_path, with_q):
+    expected = [1e3, 1e4] if with_q else [np.inf, np.inf]
+    np.testing.assert_allclose(_grpc(tmp_path, with_q=with_q).Qs, expected)

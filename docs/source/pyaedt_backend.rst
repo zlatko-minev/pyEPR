@@ -102,6 +102,20 @@ the same shapes pyEPR's diagonalizer expects.
                                        student_version=True)
 
 
+Same physics as the COM path
+----------------------------
+
+Participations, energies and signs use the same formulas as
+:class:`pyEPR.DistributedAnalysis`, and the results go through the same
+:class:`pyEPR.QuantumAnalysis`, including its default rescaling of the
+participations (``config.epr.renorm_pj``):
+
+.. code-block:: python
+
+   eprd.do_EPR_analysis()
+   epra = eprd.to_quantum_analysis()
+   epra.analyze_all_variations(cos_trunc=8, fock_trunc=15)
+
 How it works over gRPC
 ----------------------
 
