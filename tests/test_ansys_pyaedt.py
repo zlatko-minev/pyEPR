@@ -367,6 +367,30 @@ def test_analyze_agrees_with_quantum_analysis(tmp_path):
     np.testing.assert_allclose(np.array(f_nd) * 1e-6, qa.results["0"]["f_ND"], rtol=1e-12)
 
 
+@pytest.mark.parametrize("modes, numbers", [([1], [1]), ([1, 0], [1, 0]), ([1, 1], [1])])
+def test_selected_modes_keep_their_hfss_numbers(tmp_path, modes, numbers):
+    """As on the COM path, the results are labeled with the HFSS mode numbers."""
+    trunc = dict(cos_trunc=6, fock_trunc=6, print_result=False)
+    expected = _grpc(tmp_path).to_quantum_analysis().analyze_variation("0", modes=[1], **trunc)
+
+    eprd = _grpc(tmp_path).do_EPR_analysis(modes=modes)
+    qa = eprd.to_quantum_analysis()
+    for table in (qa.PM, qa.PM_cap, qa.SM, qa.sols, qa.Qm_coupling, qa.freqs_hfss, qa.Qs,
+                  qa.I_peak, qa.V_peak):
+        assert list(table["0"].index) == numbers
+    assert list(qa.OM["0"].columns) == list(qa.ansys_energies["0"]) == qa.modes["0"] == numbers
+
+    res = qa.analyze_variation("0", modes=[1], **trunc)
+    for key in ("f_0", "f_1", "f_ND", "chi_O1", "chi_ND", "Pm_normed", "ZPF"):
+        np.testing.assert_allclose(res[key], expected[key], err_msg=key)
+    assert list(res["f_0"].index) == [1]
+
+    # The arrays of the class itself have one row per analyzed mode, in the order given.
+    np.testing.assert_allclose(eprd.epr_zpf()[numbers.index(1)], res["ZPF"][0])
+    chi = eprd.analyze(cos_trunc=6, fock_trunc=6)[1]
+    np.testing.assert_allclose(chi, qa.analyze_variation("0", **trunc)["chi_ND"], rtol=1e-9)
+
+
 @pytest.mark.parametrize("with_q", [True, False])
 def test_grpc_quality_factors(tmp_path, with_q):
     expected = [1e3, 1e4] if with_q else [np.inf, np.inf]
@@ -382,9 +406,10 @@ def test_grpc_fields_and_lj_are_of_the_requested_variation(tmp_path, variation, 
     assert eprd.to_quantum_analysis().get_frequencies(swp_variable="Lj") is not None
 
 
-def test_unreadable_variation_raises(tmp_path):
+@pytest.mark.parametrize("variation", ["Lj=14nH", "Lj='14nH',gap='20um'"])
+def test_unreadable_variation_raises(tmp_path, variation):
     with pytest.raises(ValueError, match="cannot read"):
-        _grpc(tmp_path, variation="Lj=14nH")
+        _grpc(tmp_path, variation=variation)
 
 
 def test_junction_capacitance_is_the_same_as_com(tmp_path):
@@ -400,6 +425,11 @@ def test_junction_capacitance_is_the_same_as_com(tmp_path):
     np.testing.assert_allclose(eprd.Ljs, Ljs)
     np.testing.assert_allclose(eprd.Cjs, Cjs)
     np.testing.assert_allclose(Cjs, [0, 2e-15, 3e-15, 0])
+
+    # COM ignored Cj_variable before, so scripts may name a variable that HFSS lacks.
+    junction["Cj_variable"] = "Cj_alice"
+    with pytest.raises(KeyError, match="Cj_variable 'Cj_alice' is not a variable"):
+        DistributedAnalysis.get_junctions_L_and_C(com, "0")
 
 
 @pytest.mark.parametrize("surfaces, name, th", [
@@ -429,3 +459,20 @@ def test_design_without_junctions(tmp_path):
     qa = eprd.to_quantum_analysis()
     qa.analyze_variation("0", cos_trunc=6, fock_trunc=6, print_result=False)
     np.testing.assert_allclose(qa.results["0"]["f_0"], np.array(_FakeAedt.FREQS) * 1e3)
+
+
+def test_junctions_are_read_when_analyzing(tmp_path):
+    """As in DistributedAnalysis, a junction added after construction is analyzed."""
+    pinfo = ProjectInfo(do_connect=False, setup_name="Setup")
+    eprd = PyaedtDistributedAnalysis(pinfo)
+    eprd._hfss = _FakeAedt(tmp_path)
+    pinfo.junctions.update(JUNCTIONS)
+    assert eprd.do_EPR_analysis().PJ.shape == (2, 2)
+    assert eprd.to_quantum_analysis().PM["0"].shape == (2, 2)
+
+
+def test_failed_analysis_keeps_the_previous_results(tmp_path):
+    eprd = _grpc(tmp_path)
+    with pytest.raises(IndexError):
+        eprd.do_EPR_analysis("Lj='14nH' gap='20um'", modes=[2])
+    assert eprd.to_quantum_analysis()._hfss_variables["0"]["_Lj"] == "12nH"

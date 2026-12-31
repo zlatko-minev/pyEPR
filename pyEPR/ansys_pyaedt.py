@@ -88,7 +88,7 @@ _L_UNITS = [("ph", 1e-12), ("nh", 1e-9), ("uh", 1e-6), ("mh", 1e-3), ("kh", 1e3)
 
 def _parse_variation(variation: str) -> Dict[str, str]:
     """``"Lj='12nH' gap='20um'"`` -> ``{"Lj": "12nH", "gap": "20um"}``."""
-    pattern = r"(\S+)='([^']*)'"
+    pattern = r"([^\s',;]+)='([^']*)'"
     if re.sub(pattern, "", variation).strip():
         raise ValueError(f"cannot read {variation!r}; expected e.g. \"Lj='12nH' gap='20um'\"")
     return dict(re.findall(pattern, variation))
@@ -467,25 +467,30 @@ class PyaedtDistributedAnalysis:
 
         ``variation`` is a solved variation as HFSS writes it, e.g.
         ``"Lj='12nH' gap='20um'"``. The default is the design's current one.
+
+        ``modes`` are the HFSS modes to analyze, counted from 0, e.g. ``[2, 4]``.
+        The default is all of them. The arrays have one row per mode, in this order;
+        :meth:`to_quantum_analysis` labels the rows with the HFSS mode numbers.
         """
         if self._hfss is None:
             self.connect()
         setup_solution = f"{self.pinfo.setup_name} : LastAdaptive"
         variation = variation or self._hfss.odesign.GetNominalVariation()
-        self.variables = _parse_variation(variation)
+        variables = _parse_variation(variation)
 
         freqs, Qs = self._eigenmodes(setup_solution, variation)
         fc = _GrpcFieldCalc(self._hfss, setup_solution, variation, len(freqs))
         if modes is None:
             modes = list(range(len(freqs)))
+        modes = list(dict.fromkeys(modes))  # each mode once, as DistributedAnalysis does
         freqs, Qs = freqs[modes], Qs[modes]
         M = len(modes)
 
-        jnames = self.junction_names
+        jnames = list(self.pinfo.junctions)  # read now, as DistributedAnalysis does
         J = len(jnames)
         jdicts = [self.pinfo.junctions[n] for n in jnames]
-        Ljs = np.array([self._resolve_Lj(jd, self.variables) for jd in jdicts])
-        Cjs = np.array([self._resolve_Cj(jd, self.variables) for jd in jdicts])
+        Ljs = np.array([self._resolve_Lj(jd, variables) for jd in jdicts])
+        Cjs = np.array([self._resolve_Cj(jd, variables) for jd in jdicts])
 
         dissipative = self.pinfo.dissipative
         for name in ("seams", "dielectrics_bulk"):
@@ -541,6 +546,7 @@ class PyaedtDistributedAnalysis:
 
         self.freqs_GHz, self.Ljs, self.PJ, self.SJ = freqs, Ljs, PJ, SJ
         self.Qs, self.Cjs, self.PJ_cap, self.energies = Qs, Cjs, PJ_cap, energies
+        self.junction_names, self.variables = jnames, variables
         self.dissipatives = dissipatives
         self.results = {
             "freqs_hfss_GHz": freqs, "Ljs": Ljs, "Pm": PJ, "Sm": SJ,
@@ -564,7 +570,7 @@ class PyaedtDistributedAnalysis:
         return QuantumAnalysis.from_arrays(
             self.freqs_GHz, self.Ljs, self.PJ * self.SJ, Qs=self.Qs, Cjs_F=self.Cjs,
             p_cap=self.PJ_cap, junction_names=self.junction_names,
-            variables=self.variables, energies=self.energies,
+            variables=self.variables, energies=self.energies, modes=self.results["modes"],
             dissipatives=self.dissipatives, do_print_info=do_print_info, **kwargs)
 
     def epr_zpf(self) -> np.ndarray:
