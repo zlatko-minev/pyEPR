@@ -528,6 +528,12 @@ def _parse_single_palace_csv_dir(
 
         if pidx in epr_ports:
             p_raw[:, j] = epr_ports[pidx]
+        elif pidx not in v_ports and pidx not in i_ports:
+            known = sorted({*epr_ports, *v_ports, *i_ports})
+            raise KeyError(
+                f"Junction {jname!r}: port {pidx} is not in the Palace output "
+                f"(ports found: {known})."
+            )
         elif e_ind_tot is not None and np.any(e_ind_tot > 0.0):
             # Palace stores peak phasors (V, I) and time-averaged energies (1/4 factor).
             # Prefer port voltage V when present: on parallel L||C junctions, V yields

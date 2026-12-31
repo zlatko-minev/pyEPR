@@ -481,3 +481,10 @@ def test_run_palace_subprocess_mock(tmp_path, monkeypatch):
     monkeypatch.setattr("subprocess.run", _missing)
     with pytest.raises(FileNotFoundError, match="Palace or MPI launcher not found"):
         run_palace(cfg_path, n_procs=1, mpiexec=None, palace_exe="missing_palace")
+
+
+def test_unknown_junction_port_raises():
+    """A wrong port number gave a participation of 0 without an error."""
+    data = Path(__file__).parent / "data" / "palace_transmon_amr"
+    with pytest.raises(KeyError, match="port 9 is not in the Palace output"):
+        parse_palace_output(data, junctions={"j": {"port_index": 9, "Lj_henries": 1e-8}})

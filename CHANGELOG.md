@@ -5,6 +5,19 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### New features
+
+- **AWS Palace backend** (by @midhatn). `from_palace_output` and
+  `PalaceDistributedAnalysis` read a Palace eigenmode run, including adaptive
+  mesh refinement, into `QuantumAnalysis`, so EPR analysis works without an
+  Ansys license. Every lumped port with `L > 0` counts as a junction; use
+  `junctions=` if some are linear inductors. See the Palace page in the docs and
+  Tutorial 8.
+
+---
+
 ## [1.1.0] — 2026-12-29
 
 Solver-neutral `QuantumAnalysis.from_arrays`, AEDT Student Edition support, and
