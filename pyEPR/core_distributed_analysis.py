@@ -1229,6 +1229,11 @@ class DistributedAnalysis(object):
                 _variables = self._hfss_variables[variation]
 
                 def _parse(name):
+                    if "_" + val[name] not in _variables:
+                        raise KeyError(
+                            f"Junction {junc_name!r}: {name} {val[name]!r} is not "
+                            f"a variable of variation {variation!r} in HFSS."
+                        )
                     return (
                         ureg.Quantity(_variables["_" + val[name]])
                         .to_base_units()
@@ -1236,8 +1241,10 @@ class DistributedAnalysis(object):
                     )
 
                 Ljs[junc_name] = _parse("Lj_variable")
-                Cjs[junc_name] = 2e-15  # _parse(
-                # 'Cj_variable') if 'Cj_variable' in val else 0
+                if val.get("Cj_farads") is not None:
+                    Cjs[junc_name] = float(val["Cj_farads"])
+                else:
+                    Cjs[junc_name] = _parse("Cj_variable") if val.get("Cj_variable") else 0.0
 
         return Ljs, Cjs
 

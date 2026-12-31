@@ -9,6 +9,13 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ### Behavior changes
 
+- **The junction capacitance is the one you give, or 0.** The COM backend always
+  used 2 fF, and the PyAEDT backend read only `Cj_farads`. Now both backends use
+  `Cj_farads` (in farads) if it is set, otherwise the HFSS variable `Cj_variable`,
+  otherwise 0. For transmons without a junction capacitor in HFSS, `Pm` went up by
+  about 0.01 to 0.02 and chi changed by less than 0.1 MHz. For the previous numbers,
+  set `Cj_farads` to `2e-15`. A `Cj_variable` that HFSS does not have is now an
+  error.
 - **The PyAEDT (gRPC) backend now rescales participations as the COM backend
   does.** `PyaedtDistributedAnalysis` did not read the magnetic field energy, so
   `analyze()` and `epr_zpf()` skipped the default rescaling
@@ -28,7 +35,12 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 - **`PyaedtDistributedAnalysis.to_quantum_analysis()`** returns a
   `QuantumAnalysis`, with sweeps, reports and plots, from a gRPC extraction. The
-  class also has `energies`, `Qs`, `Cjs` and `PJ_cap` now.
+  class also has `energies`, `Qs`, `Cjs` and `PJ_cap` now. After
+  `do_EPR_analysis(modes=[2, 4])` the modes are numbered 2 and 4, as on the COM
+  path; `QuantumAnalysis.from_arrays` has a new `modes` argument for this.
+- **The PyAEDT backend calculates `Qsurf_*`** for `dielectric_surfaces`, as the
+  COM backend does. It logs a warning for `seams` and `dielectrics_bulk`, which it
+  does not calculate.
 
 ### Bug fixes
 
@@ -45,6 +57,14 @@ Versions follow [Semantic Versioning](https://semver.org/).
 - **Analysis of selected modes** (#227, by @joeyyaker). After
   `do_EPR_analysis(modes=...)`, `QuantumAnalysis` raised a `KeyError` or paired
   modes with the wrong frequencies unless they were the first N modes.
+- **PyAEDT backend: `do_EPR_analysis(variation=...)` mixed two variations.** The
+  frequencies were those of `variation`, but the fields and `Lj` were those of the
+  design's current variation.
+- **PyAEDT backend: wrong participations with more than 10 modes.** Modes above 10
+  could stay excited while another mode was evaluated.
+- **Designs without junctions** work in the PyAEDT backend and in
+  `QuantumAnalysis.from_arrays`. The PyAEDT backend now reads the junctions when
+  it analyzes, as the COM backend does, not when the object is created.
 
 ---
 

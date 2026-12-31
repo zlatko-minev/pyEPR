@@ -52,10 +52,15 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import tempfile
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+from . import config, logger
+from .ansys import ureg
+from .calcs.constants import epsilon_0
 
 __all__ = ["PyaedtDistributedAnalysis", "compute_p_mj"]
 
@@ -76,9 +81,17 @@ def _require_pyaedt():
 
 
 # ---------------------------------------------------------------------------
-#  Unit parsing  (e.g. "12.9201nH" -> 1.29201e-08)
+#  Parsing of variations and units  (e.g. "12.9201nH" -> 1.29201e-08)
 # ---------------------------------------------------------------------------
-_L_UNITS = [("nh", 1e-9), ("uh", 1e-6), ("mh", 1e-3), ("kh", 1e3), ("h", 1.0)]
+_L_UNITS = [("ph", 1e-12), ("nh", 1e-9), ("uh", 1e-6), ("mh", 1e-3), ("kh", 1e3), ("h", 1.0)]
+
+
+def _parse_variation(variation: str) -> Dict[str, str]:
+    """``"Lj='12nH' gap='20um'"`` -> ``{"Lj": "12nH", "gap": "20um"}``."""
+    pattern = r"([^\s',;]+)='([^']*)'"
+    if re.sub(pattern, "", variation).strip():
+        raise ValueError(f"cannot read {variation!r}; expected e.g. \"Lj='12nH' gap='20um'\"")
+    return dict(re.findall(pattern, variation))
 
 
 def _parse_henries(expr: str) -> float:
@@ -151,18 +164,22 @@ class _GrpcFieldCalc:
        ``EnterLine`` / ``Integrate`` themselves are all fine over gRPC.
     """
 
-    def __init__(self, hfss, setup_solution: str):
+    def __init__(self, hfss, setup_solution: str, variation: str, n_modes: int):
         self._ofr = hfss.ofieldsreporter
         self._sol = hfss.odesign.GetModule("Solutions")
         self._setup = setup_solution
+        self._n_modes = n_modes
+        self._lv = []                        # ["Lj:=", "12nH", "gap:=", "20um"]
+        for name, value in _parse_variation(variation).items():
+            self._lv += [f"{name}:=", value]
         self._wdir = getattr(hfss, "working_directory", None) or tempfile.gettempdir()
 
     def set_mode(self, mode_index_0based: int, phase: float = 0.0) -> None:
         """Normalize fields to one eigenmode via EditSources (over gRPC)."""
         n = mode_index_0based + 1            # HFSS is 1-based
-        n_modes = max(10, n)
-        mags = ["1" if i + 1 == n else "0" for i in range(n_modes)]
-        phs = [str(phase) if i + 1 == n else "0" for i in range(n_modes)]
+        # One entry per solved mode: a mode that is left out keeps its last setting.
+        mags = ["1" if i + 1 == n else "0" for i in range(self._n_modes)]
+        phs = [str(phase) if i + 1 == n else "0" for i in range(self._n_modes)]
         self._sol.EditSources(
             [
                 ["FieldType:=", "EigenPeakElectricField"],
@@ -178,7 +195,8 @@ class _GrpcFieldCalc:
         path = os.path.join(self._wdir, "epr_calc.fld")
         if os.path.isfile(path):
             os.remove(path)
-        ofr.CalculatorWrite(path, ["Solution:=", self._setup], ["Phase:=", "0deg"])
+        ofr.CalculatorWrite(path, ["Solution:=", self._setup],
+                            self._lv + ["Phase:=", "0deg"])
         with open(path) as fh:
             val = float(fh.readlines()[-1].strip())
         try:
@@ -211,6 +229,18 @@ class _GrpcFieldCalc:
             o.CalcOp("Dot")
             o.CalcOp("Real")
             o.EnterVol(obj)
+            o.CalcOp("Integrate")
+        return self._evaluate(build)
+
+    def surface_integral(self, surface: str) -> float:
+        """``Re∫ E·E* dS`` over ``surface``, over gRPC."""
+        def build(o):
+            o.EnterQty("E")
+            o.EnterQty("E")
+            o.CalcOp("Conj")
+            o.CalcOp("Dot")
+            o.CalcOp("Real")
+            o.EnterSurf(surface)
             o.CalcOp("Integrate")
         return self._evaluate(build)
 
@@ -314,6 +344,8 @@ class PyaedtDistributedAnalysis:
         self.Cjs: Optional[np.ndarray] = None
         self.Qs: Optional[np.ndarray] = None
         self.energies: Dict[int, Dict[str, float]] = {}
+        self.dissipatives: Dict[str, List[float]] = {}
+        self.variables: Dict[str, str] = {}
         self.results: Dict = {}
 
     # ---- connection --------------------------------------------------------
@@ -374,18 +406,30 @@ class PyaedtDistributedAnalysis:
         self.disconnect()
 
     # ---- extraction --------------------------------------------------------
-    def _resolve_Lj(self, jdict) -> float:
+    def _resolve_Lj(self, jdict, variables) -> float:
         """Junction inductance in Henries from a junction dict.
 
-        Uses ``Lj_henries`` if given; otherwise reads the HFSS design variable
-        named by ``Lj_variable`` (e.g. ``"12.9201nH"``) over gRPC and parses it.
+        Uses ``Lj_henries`` if given; otherwise ``Lj_variable``, from the analyzed
+        variation or, if it is not listed there, from the design over gRPC.
         """
         if jdict.get("Lj_henries") is not None:
             return float(jdict["Lj_henries"])
         var = jdict.get("Lj_variable")
         if not var:
             raise ValueError("junction needs 'Lj_variable' or 'Lj_henries'")
-        return _parse_henries(self._hfss.odesign.GetVariableValue(var))
+        return _parse_henries(variables.get(var) or self._hfss.odesign.GetVariableValue(var))
+
+    def _resolve_Cj(self, jdict, variables) -> float:
+        """Junction capacitance in farads, as in ``DistributedAnalysis``: ``Cj_farads``
+        if given, otherwise ``Cj_variable``, otherwise 0.
+        """
+        if jdict.get("Cj_farads") is not None:
+            return float(jdict["Cj_farads"])
+        var = jdict.get("Cj_variable")
+        if not var:
+            return 0.0
+        value = variables.get(var) or self._hfss.odesign.GetVariableValue(var)
+        return ureg.Quantity(value).to_base_units().magnitude
 
     def _eigenmodes(self, setup_solution: str, variation: str = ""):
         """Eigenmode frequencies (GHz) and Qs via ExportEigenmodes over gRPC.
@@ -417,25 +461,45 @@ class PyaedtDistributedAnalysis:
         """Extract ``p_mj``, signs, frequencies and ``L_j`` for every mode — pure gRPC.
 
         Populates ``self.freqs_GHz``, ``self.Qs``, ``self.Ljs``, ``self.Cjs``,
-        ``self.PJ`` and ``self.PJ_cap`` (M×J, before rescaling), ``self.SJ`` (M×J)
-        and ``self.energies`` (the total energies of each mode). Returns ``self``.
+        ``self.PJ`` and ``self.PJ_cap`` (M×J, before rescaling), ``self.SJ`` (M×J),
+        ``self.energies`` (the total energies of each mode) and
+        ``self.dissipatives`` (the Q of each dielectric surface). Returns ``self``.
+
+        ``variation`` is a solved variation as HFSS writes it, e.g.
+        ``"Lj='12nH' gap='20um'"``. The default is the design's current one.
+
+        ``modes`` are the HFSS modes to analyze, counted from 0, e.g. ``[2, 4]``.
+        The default is all of them. The arrays have one row per mode, in this order;
+        :meth:`to_quantum_analysis` labels the rows with the HFSS mode numbers.
         """
         if self._hfss is None:
             self.connect()
         setup_solution = f"{self.pinfo.setup_name} : LastAdaptive"
-        fc = _GrpcFieldCalc(self._hfss, setup_solution)
+        variation = variation or self._hfss.odesign.GetNominalVariation()
+        variables = _parse_variation(variation)
 
         freqs, Qs = self._eigenmodes(setup_solution, variation)
+        fc = _GrpcFieldCalc(self._hfss, setup_solution, variation, len(freqs))
         if modes is None:
             modes = list(range(len(freqs)))
+        modes = list(dict.fromkeys(modes))  # each mode once, as DistributedAnalysis does
         freqs, Qs = freqs[modes], Qs[modes]
         M = len(modes)
 
-        jnames = self.junction_names
+        jnames = list(self.pinfo.junctions)  # read now, as DistributedAnalysis does
         J = len(jnames)
         jdicts = [self.pinfo.junctions[n] for n in jnames]
-        Ljs = np.array([self._resolve_Lj(jd) for jd in jdicts]) if J else np.array([])
-        Cjs = np.array([float(jd.get("Cj_farads", 0.0) or 0.0) for jd in jdicts])
+        Ljs = np.array([self._resolve_Lj(jd, variables) for jd in jdicts])
+        Cjs = np.array([self._resolve_Cj(jd, variables) for jd in jdicts])
+
+        dissipative = self.pinfo.dissipative
+        for name in ("seams", "dielectrics_bulk"):
+            if dissipative[name]:
+                logger.warning("The PyAEDT backend does not calculate Q for `%s`.", name)
+        surfaces = dissipative["dielectric_surfaces"] or {}
+        if isinstance(surfaces, list):  # names only: default properties
+            surfaces = dict.fromkeys(surfaces)
+        dissipatives = {f"Qsurf_{name}": [] for name in surfaces}
 
         PJ = np.zeros((M, J))
         PJ_cap = np.zeros((M, J))
@@ -447,15 +511,15 @@ class PyaedtDistributedAnalysis:
             U_H_raw = fc.energy_magnetic("AllObjects")
             U_E_raw = fc.energy_electric("AllObjects")
             Ucaps, Vs = [], []
-            for jd in jdicts:
+            for jd, Cj in zip(jdicts, Cjs):
                 V = fc.line_voltage(jd["line"])
                 Vs.append(V)
-                Ucaps.append(0.5 * float(jd.get("Cj_farads", 0.0) or 0.0) * V * V)
-            for ji, jd in enumerate(jdicts):
+                Ucaps.append(0.5 * Cj * V * V)
+            for ji in range(J):
                 p, s = compute_p_mj(
                     V_peak=Vs[ji], freq_hz=float(freqs[mi]) * 1e9,
                     Lj_henries=float(Ljs[ji]), U_E_raw=U_E_raw,
-                    Cj_farads=float(jd.get("Cj_farads", 0.0) or 0.0),
+                    Cj_farads=Cjs[ji],
                     sum_Ucap_other=sum(Ucaps) - Ucaps[ji],
                 )
                 PJ[mi, ji] = p
@@ -473,8 +537,17 @@ class PyaedtDistributedAnalysis:
                 "U_norm": U_tot_cap,
             }
 
+            # As in DistributedAnalysis.get_Qsurface.
+            for name, properties in surfaces.items():
+                d = {**config.dissipation, **(properties or {})}
+                U_surf = fc.surface_integral(name) * d["th"] * epsilon_0 * d["eps_r"]
+                dissipatives[f"Qsurf_{name}"].append(
+                    U_E_raw / (U_surf * d["tan_delta_surf"]))
+
         self.freqs_GHz, self.Ljs, self.PJ, self.SJ = freqs, Ljs, PJ, SJ
         self.Qs, self.Cjs, self.PJ_cap, self.energies = Qs, Cjs, PJ_cap, energies
+        self.junction_names, self.variables = jnames, variables
+        self.dissipatives = dissipatives
         self.results = {
             "freqs_hfss_GHz": freqs, "Ljs": Ljs, "Pm": PJ, "Sm": SJ,
             "junctions": jnames, "modes": modes,
@@ -493,10 +566,12 @@ class PyaedtDistributedAnalysis:
 
         if self.PJ is None:
             raise RuntimeError("call do_EPR_analysis() first")
+        kwargs.setdefault("Qm_coupling", {})  # no ports: empty, as on the COM path
         return QuantumAnalysis.from_arrays(
             self.freqs_GHz, self.Ljs, self.PJ * self.SJ, Qs=self.Qs, Cjs_F=self.Cjs,
             p_cap=self.PJ_cap, junction_names=self.junction_names,
-            energies=self.energies, do_print_info=do_print_info, **kwargs)
+            variables=self.variables, energies=self.energies, modes=self.results["modes"],
+            dissipatives=self.dissipatives, do_print_info=do_print_info, **kwargs)
 
     def epr_zpf(self) -> np.ndarray:
         """Reduced zero-point flux ``ϕ_zpf`` (M×J), after the same rescaling of the

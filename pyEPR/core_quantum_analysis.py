@@ -234,7 +234,7 @@ class HamiltonianResultsContainer(OrderedDict):
             self._lookup_var_value(self[k]["hfss_variables"], vs) for k in variations
         ]
         parsed = [self._parse_var_quantity(v) for v in raw_vals]
-        if all(q is not None for q in parsed):
+        if parsed and all(q is not None for q in parsed):
             ref = parsed[0]
             for q in parsed[1:]:
                 if not q.is_compatible_with(ref):
@@ -575,6 +575,7 @@ class QuantumAnalysis(object):
         p_cap: Optional[Any] = None,
         junction_names: Optional[Sequence[str]] = None,
         mode_names: Optional[Sequence[Any]] = None,
+        modes: Optional[Sequence[int]] = None,
         variables: Optional[Mapping[str, Any]] = None,
         variation: str = "0",
         Qm_coupling: Optional[Any] = None,
@@ -628,6 +629,11 @@ class QuantumAnalysis(object):
             a mapping, or defaulted to ``['jj_0', ...]``.
         mode_names : sequence, optional
             Optional human-readable mode labels stored in ``project_info``.
+        modes : sequence of int, optional
+            The solver's mode number of each row, e.g. ``[2, 4]`` when only
+            these two were analyzed.  The results are labeled with them.
+            Defaults to ``0, ..., M - 1``.  The keys of ``energies`` and
+            ``sols`` are still row numbers.
         variables : mapping, optional
             Design/sweep variables for this variation (stored as
             ``hfss_variables`` so ``get_frequencies(swp_variable=...)`` and
@@ -669,7 +675,7 @@ class QuantumAnalysis(object):
             Optional ``{variation_label: spec_dict}`` mapping for building a
             multi-variation sweep in one call.  Each ``spec_dict`` may specify
             ``freqs_GHz``, ``Ljs_H``, ``p_signed`` and optionally ``Qs``,
-            ``Cjs_F``, ``p_cap``, ``variables``, ``Qm_coupling``,
+            ``Cjs_F``, ``p_cap``, ``modes``, ``variables``, ``Qm_coupling``,
             ``dissipatives``, ``energies`` (or alias ``ansys_energies``),
             ``sols``, ``mesh``, ``convergence``, ``convergence_f_pass``.
             Missing keys fall back to top-level arguments.
@@ -757,7 +763,7 @@ class QuantumAnalysis(object):
                 )
 
             n_juncs = int(l_arr.size)
-            if n_juncs == 0 or not np.all(np.isfinite(l_arr)) or np.any(l_arr <= 0.0):
+            if not np.all(np.isfinite(l_arr)) or np.any(l_arr <= 0.0):
                 raise ValueError(
                     f"Variation {var_key!r}: Ljs_H must be finite and strictly positive."
                 )
@@ -956,6 +962,14 @@ class QuantumAnalysis(object):
             var_res["mesh"] = spec.get("mesh", mesh)
             var_res["convergence"] = spec.get("convergence", convergence)
             var_res["convergence_f_pass"] = spec.get("convergence_f_pass", convergence_f_pass)
+            numbers = spec.get("modes", modes)
+            if numbers is not None:  # label by mode number, as DistributedAnalysis does
+                numbers = var_res["modes"] = list(numbers)
+                for key in ("Pm", "Pm_cap", "Sm", "sols", "Qm_coupling", "Qs",
+                            "freqs_hfss_GHz", "I_peak", "V_peak"):
+                    var_res[key].index = numbers
+                var_res["Om"].columns = numbers
+                var_res["ansys_energies"] = OrderedDict(zip(numbers, energies_out.values()))
             results_all[var_key] = var_res
 
         pinfo = Dict(
@@ -1427,7 +1441,7 @@ class QuantumAnalysis(object):
 
         # Get matrices
         PJ, SJ, Om, EJ, PHI_zpf, PJ_cap, n_zpf = self.get_epr_base_matrices(variation)
-        freqs_hfss = self.freqs_hfss[variation].values[(modes)]
+        freqs_hfss = self.freqs_hfss[variation][modes].values
         Ljs = self.Ljs[variation].values
 
         # reduce matrices to only include certain modes/junctions

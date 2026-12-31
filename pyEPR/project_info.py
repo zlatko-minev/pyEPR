@@ -60,8 +60,11 @@ class ProjectInfo(object):
                 Length in HFSS of the junction rectangle and line (specified in meters).
                 To create, you can use :code:`epr.parse_units('100um')`.
         * ``Cj_variable`` (str, optional) [experimental]:
-                Name of HFSS variable that specifies junction inductance Cj defined
+                Name of HFSS variable that specifies junction capacitance Cj defined
                 on the boundary condition in HFSS. DO NOT USE Global names that start with ``$``.
+        * ``Cj_farads`` (float, optional):
+                Junction capacitance in farads, used instead of ``Cj_variable``.
+                Without either, the capacitance is 0.
 
     Warning:
 

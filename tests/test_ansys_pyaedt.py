@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+from pyEPR import DistributedAnalysis, ProjectInfo, config
 from pyEPR.ansys_pyaedt import (
     PyaedtDistributedAnalysis,
     compute_p_mj,
@@ -90,6 +91,7 @@ def test_compute_p_mj_rejects_bad_inputs():
     ("1.5H", 1.5),
     ("12.9201NH", 12.9201e-9),   # case-insensitive
     ("  3nH ", 3e-9),            # surrounding whitespace
+    ("800pH", 800e-12),
     ("4e-9", 4e-9),             # unit-less / already SI
     ("4.2", 4.2),
 ])
@@ -243,6 +245,7 @@ class _FakeAedt:
     KAPPA = (4.8e-3, 7.1e-4)
     E_RAW = (4.2e-23, 3.9e-23)
     H_RAW = (0.6e-23, 3.7e-23)
+    S_RAW = (2.0e-9, 3.0e-9)   # ∫E·E* over a surface
     V = ({"l1": -1.9e-5 + 1e-7j, "l2": 5e-6 + 0j}, {"l1": 2e-6 + 0j, "l2": 4e-6 + 0j})
 
     def GetModule(self, name):
@@ -250,7 +253,14 @@ class _FakeAedt:
         return self
 
     def EditSources(self, args):
+        assert len(args[1][3]) == len(args[1][5]) == len(self.FREQS)
         self.mode = args[1][3].index("1")
+
+    def GetNominalVariation(self):
+        return "Lj='12nH' gap='20um'"
+
+    def GetVariableValue(self, name):
+        return {"Cj": "3fF"}[name]
 
     def ExportEigenmodes(self, setup, variation, path):
         with open(path, "w") as fh:
@@ -261,11 +271,12 @@ class _FakeAedt:
         self.stack = []
 
     def __getattr__(self, name):
-        if name not in ("EnterQty", "ClcMaterial", "CalcOp", "EnterVol", "EnterLine"):
+        if name not in ("EnterQty", "ClcMaterial", "CalcOp", "EnterVol", "EnterLine", "EnterSurf"):
             raise AttributeError(name)
         return lambda *args: self.stack.append((name, *args))
 
-    def CalculatorWrite(self, path, solution, phase):
+    def CalculatorWrite(self, path, solution, variation):
+        self.variation = variation
         s = self.stack
         energy = lambda field, material: [  # noqa: E731
             ("EnterQty", field), ("ClcMaterial", material, "mult"), ("EnterQty", field),
@@ -276,6 +287,8 @@ class _FakeAedt:
             value = self.E_RAW[self.mode]
         elif s == energy("H", "Permeability (mu)"):
             value = self.H_RAW[self.mode]
+        elif s[-2][0] == "EnterSurf":
+            value = self.S_RAW[self.mode]
         else:
             volts = self.V[self.mode][s[2][1]]
             value = volts.real if s[1] == ("CalcOp", "Real") else volts.imag
@@ -289,17 +302,16 @@ JUNCTIONS = {
 }
 
 
-def _grpc(tmp_path, **kwargs):
-    pinfo = SimpleNamespace(junctions=JUNCTIONS, setup_name="Setup")
+def _grpc(tmp_path, junctions=JUNCTIONS, surfaces=None, variation="", **kwargs):
+    pinfo = ProjectInfo(do_connect=False, setup_name="Setup", junctions=junctions,
+                        dielectric_surfaces=surfaces)
     eprd = PyaedtDistributedAnalysis(pinfo)
     eprd._hfss = _FakeAedt(tmp_path, **kwargs)
-    return eprd.do_EPR_analysis()
+    return eprd.do_EPR_analysis(variation)
 
 
 def _com_mode(mode):
     """What DistributedAnalysis computes from the same energies and voltages."""
-    from pyEPR import DistributedAnalysis
-
     omega = 2 * np.pi * _FakeAedt.FREQS[mode] * 1e9
 
     def current(variation, line, Lj, Cj):
@@ -355,7 +367,112 @@ def test_analyze_agrees_with_quantum_analysis(tmp_path):
     np.testing.assert_allclose(np.array(f_nd) * 1e-6, qa.results["0"]["f_ND"], rtol=1e-12)
 
 
+@pytest.mark.parametrize("modes, numbers", [([1], [1]), ([1, 0], [1, 0]), ([1, 1], [1])])
+def test_selected_modes_keep_their_hfss_numbers(tmp_path, modes, numbers):
+    """As on the COM path, the results are labeled with the HFSS mode numbers."""
+    trunc = dict(cos_trunc=6, fock_trunc=6, print_result=False)
+    expected = _grpc(tmp_path).to_quantum_analysis().analyze_variation("0", modes=[1], **trunc)
+
+    eprd = _grpc(tmp_path).do_EPR_analysis(modes=modes)
+    qa = eprd.to_quantum_analysis()
+    for table in (qa.PM, qa.PM_cap, qa.SM, qa.sols, qa.Qm_coupling, qa.freqs_hfss, qa.Qs,
+                  qa.I_peak, qa.V_peak):
+        assert list(table["0"].index) == numbers
+    assert list(qa.OM["0"].columns) == list(qa.ansys_energies["0"]) == qa.modes["0"] == numbers
+
+    res = qa.analyze_variation("0", modes=[1], **trunc)
+    for key in ("f_0", "f_1", "f_ND", "chi_O1", "chi_ND", "Pm_normed", "ZPF"):
+        np.testing.assert_allclose(res[key], expected[key], err_msg=key)
+    assert list(res["f_0"].index) == [1]
+
+    # The arrays of the class itself have one row per analyzed mode, in the order given.
+    np.testing.assert_allclose(eprd.epr_zpf()[numbers.index(1)], res["ZPF"][0])
+    chi = eprd.analyze(cos_trunc=6, fock_trunc=6)[1]
+    np.testing.assert_allclose(chi, qa.analyze_variation("0", **trunc)["chi_ND"], rtol=1e-9)
+
+
 @pytest.mark.parametrize("with_q", [True, False])
 def test_grpc_quality_factors(tmp_path, with_q):
     expected = [1e3, 1e4] if with_q else [np.inf, np.inf]
     np.testing.assert_allclose(_grpc(tmp_path, with_q=with_q).Qs, expected)
+
+
+@pytest.mark.parametrize("variation, Lj", [("", 12e-9), ("Lj='14nH' gap='20um'", 14e-9)])
+def test_grpc_fields_and_lj_are_of_the_requested_variation(tmp_path, variation, Lj):
+    eprd = _grpc(tmp_path, junctions={"j1": {"line": "l1", "Lj_variable": "Lj"}},
+                 variation=variation)
+    assert eprd.Ljs == pytest.approx([Lj])
+    assert eprd._hfss.variation == ["Lj:=", f"{Lj * 1e9:.0f}nH", "gap:=", "20um", "Phase:=", "0deg"]
+    assert eprd.to_quantum_analysis().get_frequencies(swp_variable="Lj") is not None
+
+
+@pytest.mark.parametrize("variation", ["Lj=14nH", "Lj='14nH',gap='20um'"])
+def test_unreadable_variation_raises(tmp_path, variation):
+    with pytest.raises(ValueError, match="cannot read"):
+        _grpc(tmp_path, variation=variation)
+
+
+def test_junction_capacitance_is_the_same_as_com(tmp_path):
+    junction = {"line": "l1", "Lj_variable": "Lj"}
+    junctions = {"j1": junction,
+                 "j2": {**junction, "Cj_farads": 2e-15},
+                 "j3": {**junction, "Cj_variable": "Cj"},
+                 "j4": {**junction, "Cj_variable": "Cj", "Cj_farads": 0}}
+    com = SimpleNamespace(pinfo=SimpleNamespace(junctions=junctions),
+                          _hfss_variables={"0": {"_Lj": "12nH", "_Cj": "3fF"}})
+    Ljs, Cjs = DistributedAnalysis.get_junctions_L_and_C(com, "0")
+    eprd = _grpc(tmp_path, junctions=junctions)
+    np.testing.assert_allclose(eprd.Ljs, Ljs)
+    np.testing.assert_allclose(eprd.Cjs, Cjs)
+    np.testing.assert_allclose(Cjs, [0, 2e-15, 3e-15, 0])
+
+    # COM ignored Cj_variable before, so scripts may name a variable that HFSS lacks.
+    junction["Cj_variable"] = "Cj_alice"
+    with pytest.raises(KeyError, match="Cj_variable 'Cj_alice' is not a variable"):
+        DistributedAnalysis.get_junctions_L_and_C(com, "0")
+
+
+@pytest.mark.parametrize("surfaces, name, th", [
+    (["top"], "top", None),
+    ({"top": {"th": 5e-9}}, "top", 5e-9),
+    (["AllObjects"], "AllObjects", None),
+])
+def test_grpc_surface_q(tmp_path, surfaces, name, th):
+    from pyEPR.calcs.constants import epsilon_0
+
+    sols = _grpc(tmp_path, surfaces=surfaces).to_quantum_analysis().sols["0"]
+    d = config.dissipation
+    p_surf = (np.array(_FakeAedt.S_RAW) * (th or d.th) * epsilon_0 * d.eps_r
+              / np.array(_FakeAedt.E_RAW))
+    np.testing.assert_allclose(sols[f"Qsurf_{name}"], 1 / (p_surf * d.tan_delta_surf))
+
+
+def test_q_coupling_is_empty_without_ports(tmp_path):
+    assert _grpc(tmp_path).to_quantum_analysis().Qm_coupling["0"].shape == (2, 0)
+
+
+def test_design_without_junctions(tmp_path):
+    eprd = _grpc(tmp_path, junctions={})
+    f_nd, chi = eprd.analyze(cos_trunc=6, fock_trunc=6)
+    np.testing.assert_allclose(np.array(f_nd) * 1e-9, _FakeAedt.FREQS)
+    np.testing.assert_allclose(chi, 0, atol=1e-6)
+    qa = eprd.to_quantum_analysis()
+    qa.analyze_variation("0", cos_trunc=6, fock_trunc=6, print_result=False)
+    np.testing.assert_allclose(qa.results["0"]["f_0"], np.array(_FakeAedt.FREQS) * 1e3)
+
+
+def test_junctions_are_read_when_analyzing(tmp_path):
+    """As in DistributedAnalysis, a junction added after construction is analyzed."""
+    pinfo = ProjectInfo(do_connect=False, setup_name="Setup")
+    eprd = PyaedtDistributedAnalysis(pinfo)
+    eprd._hfss = _FakeAedt(tmp_path)
+    pinfo.junctions.update(JUNCTIONS)
+    assert eprd.do_EPR_analysis().PJ.shape == (2, 2)
+    assert eprd.to_quantum_analysis().PM["0"].shape == (2, 2)
+
+
+def test_failed_analysis_keeps_the_previous_results(tmp_path):
+    eprd = _grpc(tmp_path)
+    with pytest.raises(IndexError):
+        eprd.do_EPR_analysis("Lj='14nH' gap='20um'", modes=[2])
+    assert eprd.to_quantum_analysis()._hfss_variables["0"]["_Lj"] == "12nH"

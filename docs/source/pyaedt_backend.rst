@@ -86,9 +86,9 @@ the same shapes pyEPR's diagonalizer expects.
 
 .. note::
 
-   This backend reads ``Cj_farads`` directly (a float, in farads) rather than
-   ``Cj_variable`` (an HFSS variable name used by the COM backend). Omit both to
-   treat the junction capacitance as zero.
+   If the junction has a capacitance in HFSS, give its variable as ``Cj_variable``
+   or its value as ``Cj_farads`` (a float, in farads). Without either, both backends
+   use 0.
 
 .. note::
 
