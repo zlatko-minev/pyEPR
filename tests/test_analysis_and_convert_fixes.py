@@ -142,6 +142,30 @@ def test_analyze_variation_mode_slicing_pj_cap_and_nzpf(tmp_path, monkeypatch):
     assert res["ZPF"].shape == (1, 2)
 
 
+@pytest.mark.parametrize("modes", [[1], [1, 0], [2, 0]])
+def test_analysis_of_some_modes_only(tmp_path, modes):
+    """After do_EPR_analysis(modes=...), each mode must keep its own frequency."""
+    data_file = _write_synthetic_epr_file(tmp_path, n_modes=3, n_juncs=2)
+    trunc = dict(cos_trunc=4, fock_trunc=4, print_result=False)
+    expected = QuantumAnalysis(str(data_file)).analyze_variation("0", modes=modes, **trunc)
+
+    with open(data_file, "rb") as handle:
+        data = pickle.load(handle)
+    for res in data["results"].values():  # as DistributedAnalysis saves it
+        for key in ("Pm", "Pm_cap", "Sm", "sols", "Qm_coupling"):
+            res[key] = res[key].loc[modes]
+        res["Om"] = res["Om"][modes]
+        res["ansys_energies"] = {m: res["ansys_energies"][m] for m in modes}
+        res["modes"] = modes
+    with open(data_file, "wb") as handle:
+        pickle.dump(data, handle)
+
+    res = QuantumAnalysis(str(data_file)).analyze_variation("0", **trunc)
+    for key in ("f_0", "f_1", "f_ND", "chi_O1", "chi_ND", "Pm_normed"):
+        np.testing.assert_allclose(res[key], expected[key], err_msg=key)
+    assert list(res["f_0"].index) == modes
+
+
 def test_print_variation_accepts_int(tmp_path):
     """print_variation(0) with an int index must convert to '0' without KeyError."""
     data_file = _write_synthetic_epr_file(tmp_path, n_modes=1, n_juncs=1)

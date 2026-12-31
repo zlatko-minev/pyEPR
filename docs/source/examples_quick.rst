@@ -103,32 +103,23 @@ Example 3 — Using pyEPR without Ansys HFSS
 -------------------------------------------
 
 See :ref:`without-hfss` for the full guide.  The short version: pyEPR's
-``QuantumAnalysis`` only needs a dictionary of participation ratios and
-frequencies — not an HFSS connection.  You can populate that dictionary from
-any source (Palace, custom FEM code, analytic estimates).
+``QuantumAnalysis`` only needs mode frequencies, junction inductances and
+participation ratios, not an HFSS connection.  They can come from any source
+(Palace, custom FEM code, analytic estimates).
 
 .. code-block:: python
 
    import pyEPR as epr
-   import pandas as pd
-   import numpy as np
 
-   # Suppose your solver gives you these participation ratios:
-   #   modes: ['qubit', 'cavity']
-   #   junctions: ['junction_1']
-   freqs_GHz = pd.Series({'qubit': 5.0, 'cavity': 7.2})   # GHz
-   Lj_nH     = pd.Series({'junction_1': 10.0})             # nH
-
-   # Build the p_mj DataFrame (rows = modes, columns = junctions)
-   p_mj = pd.DataFrame(
-       {'junction_1': [0.95, 0.01]},
-       index=['qubit', 'cavity'],
+   qa = epr.QuantumAnalysis.from_arrays(
+       freqs_GHz=[5.0, 7.2],         # qubit, cavity
+       Ljs_H=[10e-9],                # one junction
+       p_signed=[[0.95], [0.02]],    # rows = modes, columns = junctions
+       renorm_pj=False,              # use the participations as given
    )
+   qa.analyze_variation("0", cos_trunc=8, fock_trunc=10)
 
-   # See the without_hfss guide for how to pass these into QuantumAnalysis
-   # via the HamiltonianResultsContainer interface.
-
-See :ref:`without-hfss` for a complete working example.
+See :ref:`without-hfss` for the arguments.
 
 
 Video tutorials

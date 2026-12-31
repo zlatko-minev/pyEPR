@@ -1195,8 +1195,10 @@ class QuantumAnalysis(object):
         # ensuring proper matrix dimensionality when slicing
         junctions = (junctions,) if type(junctions) is int else junctions
 
+        analyzed = self.PM[variation].index  # HFSS mode number of each row
         if modes is None:
-            modes = list(range(self.n_modes))
+            modes = list(analyzed)
+        rows = [analyzed.get_loc(m) for m in modes]
 
         tmp_n_modes = self.n_modes
         tmp_modes = self.modes[variation]
@@ -1228,12 +1230,11 @@ class QuantumAnalysis(object):
             PHI_zpf = PHI_zpf[:, junctions]
             PJ_cap = PJ_cap[:, junctions]
 
-        if modes is not None:
-            PJ = PJ[modes, :]
-            SJ = SJ[modes, :]
-            Om = Om[modes, :][:, modes]
-            PHI_zpf = PHI_zpf[modes, :]
-            PJ_cap = PJ_cap[modes, :]
+        PJ = PJ[rows, :]
+        SJ = SJ[rows, :]
+        Om = Om[rows, :][:, rows]
+        PHI_zpf = PHI_zpf[rows, :]
+        PJ_cap = PJ_cap[rows, :]
 
         # Analytic 4-th order
         CHI_O1 = 0.25 * Om @ PJ @ inv(EJ) @ PJ.T @ Om * 1000.0  # MHz
