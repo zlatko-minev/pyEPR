@@ -5,6 +5,26 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [Unreleased]
+
+### Behavior changes
+
+- **The PyAEDT (gRPC) backend now rescales participations as the COM backend
+  does.** `PyaedtDistributedAnalysis` did not read the magnetic field energy, so
+  `analyze()` and `epr_zpf()` skipped the default rescaling
+  (`config.epr.renorm_pj = 2`) and could give a different anharmonicity than the
+  COM backend for the same solution. The formulas and defaults are unchanged.
+  `PJ` is still the participation before rescaling, as `Pm` is on the COM path.
+  For the previous numbers, set `config.epr.renorm_pj = False`.
+
+### New features
+
+- **`PyaedtDistributedAnalysis.to_quantum_analysis()`** returns a
+  `QuantumAnalysis`, with sweeps, reports and plots, from a gRPC extraction. The
+  class also has `energies`, `Qs`, `Cjs` and `PJ_cap` now.
+
+---
+
 ## [1.1.0] — 2026-12-29
 
 Solver-neutral `QuantumAnalysis.from_arrays`, AEDT Student Edition support, and
