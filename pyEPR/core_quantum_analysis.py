@@ -234,7 +234,7 @@ class HamiltonianResultsContainer(OrderedDict):
             self._lookup_var_value(self[k]["hfss_variables"], vs) for k in variations
         ]
         parsed = [self._parse_var_quantity(v) for v in raw_vals]
-        if all(q is not None for q in parsed):
+        if parsed and all(q is not None for q in parsed):
             ref = parsed[0]
             for q in parsed[1:]:
                 if not q.is_compatible_with(ref):
@@ -757,7 +757,7 @@ class QuantumAnalysis(object):
                 )
 
             n_juncs = int(l_arr.size)
-            if n_juncs == 0 or not np.all(np.isfinite(l_arr)) or np.any(l_arr <= 0.0):
+            if not np.all(np.isfinite(l_arr)) or np.any(l_arr <= 0.0):
                 raise ValueError(
                     f"Variation {var_key!r}: Ljs_H must be finite and strictly positive."
                 )
