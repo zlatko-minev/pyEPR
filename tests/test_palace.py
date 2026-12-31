@@ -279,10 +279,14 @@ def test_amr_iterations_and_multi_variation_sweep(tmp_path):
     out1 = tmp_path / "sweep_1"
     out2 = tmp_path / "sweep_2"
 
-    # Populate iteration1 and iteration2 inside sweep_1
+    # Populate iteration1, iteration2, and top-level final solve (Palace AMR convention)
     _write_palace_transmon_fixture(out1 / "iteration1", cfg_path)
     (out1 / "iteration1" / "error-indicators.csv").write_text(
-        "Norm, Minimum, Maximum, Mean\n1.20e4, 1e-5, 1e-2, 2e-4\n", encoding="utf-8"
+        "Norm, Minimum, Maximum, Mean\n0.28, 1e-5, 1e-2, 2e-4\n", encoding="utf-8"
+    )
+    (out1 / "iteration1" / "palace.json").write_text(
+        json.dumps({"Problem": {"MeshElements": 12000, "DegreesOfFreedom": 75000}}),
+        encoding="utf-8",
     )
     _write_palace_transmon_fixture(out1 / "iteration2", cfg_path)
     (out1 / "iteration2" / "eig.csv").write_text(
@@ -292,20 +296,51 @@ def test_amr_iterations_and_multi_variation_sweep(tmp_path):
         encoding="utf-8",
     )
     (out1 / "iteration2" / "error-indicators.csv").write_text(
-        "Norm, Minimum, Maximum, Mean\n2.45e4, 2e-6, 3e-3, 5e-5\n", encoding="utf-8"
+        "Norm, Minimum, Maximum, Mean\n0.21, 2e-6, 3e-3, 5e-5\n", encoding="utf-8"
+    )
+    (out1 / "iteration2" / "palace.json").write_text(
+        json.dumps({"Problem": {"MeshElements": 24000, "DegreesOfFreedom": 152000}}),
+        encoding="utf-8",
+    )
+    # Top-level directory holds the final (most recent) AMR solve
+    _write_palace_transmon_fixture(out1, cfg_path)
+    (out1 / "eig.csv").write_text(
+        "m, Re{f} (GHz), Im{f} (GHz), Q\n"
+        "1, 4.104, 1.1e-4, 1.87e4\n"
+        "2, 5.606, 2.5e-5, 1.13e5\n",
+        encoding="utf-8",
+    )
+    (out1 / "error-indicators.csv").write_text(
+        "Norm, Minimum, Maximum, Mean\n0.14, 1e-6, 1e-3, 2e-5\n", encoding="utf-8"
+    )
+    (out1 / "palace.json").write_text(
+        json.dumps({"Problem": {"MeshElements": 48000, "DegreesOfFreedom": 310000}}),
+        encoding="utf-8",
     )
 
-    # Verify AMR selection and convergence summary
+    # Verify AMR selection: "latest" MUST pick top-level pass 3, not iteration2!
     p_latest = parse_palace_output(out1, config_path=cfg_path, amr_iteration="latest")
     p_iter1 = parse_palace_output(out1, config_path=cfg_path, amr_iteration=1)
-    assert p_latest["selected_amr_iteration"] == 2
-    assert p_iter1["selected_amr_iteration"] == 1
-    assert p_latest["freqs_GHz"][0] == pytest.approx(4.101)
+    p_iter2 = parse_palace_output(out1, config_path=cfg_path, amr_iteration=2)
+    p_iter3 = parse_palace_output(out1, config_path=cfg_path, amr_iteration=3)
+    assert p_latest["selected_amr_iteration"] == 3
+    assert p_latest["data_dir"] == out1
+    assert p_latest["freqs_GHz"][0] == pytest.approx(4.104)
+    assert p_iter3["freqs_GHz"][0] == pytest.approx(4.104)
+    assert p_iter2["freqs_GHz"][0] == pytest.approx(4.101)
     assert p_iter1["freqs_GHz"][0] == pytest.approx(4.099115457610)
-    assert list(p_latest["convergence"]["Pass Number"]) == [1, 2]
-    assert p_latest["convergence"]["Max Delta Freq. %"].iloc[-1] > 0.0
 
-    # Sweep variation 2 with shifted Lj
+    conv = p_latest["convergence"]
+    assert list(conv["Pass Number"]) == [1, 2, 3]
+    # Real element counts come from palace.json, NOT error-indicators.csv Norm!
+    assert list(conv["Solved Elements"]) == [12000, 24000, 48000]
+    assert list(conv["Degrees of Freedom"]) == [75000, 152000, 310000]
+    np.testing.assert_allclose(conv["Error Indicator Norm"].to_numpy(), [0.28, 0.21, 0.14])
+    assert conv["Max Delta Freq. %"].iloc[-1] > 0.0
+    # Top-level final solve is also the last row of convergence_f_pass
+    assert p_latest["convergence_f_pass"].iloc[-1, 0] == pytest.approx(4.104)
+
+    # Sweep variation 2 with shifted Lj (verify both in-memory and explicit save)
     _write_palace_transmon_fixture(out2, tmp_path / "cfg2.json")
     pda = PalaceDistributedAnalysis(
         {"v0": out1, "v1": out2},
@@ -315,14 +350,111 @@ def test_amr_iterations_and_multi_variation_sweep(tmp_path):
     )
     fname, vars_out = pda.do_EPR_analysis()
     assert vars_out == ["v0", "v1"]
-    assert Path(fname).is_file()
+    assert fname is not None and Path(fname).is_file()
 
-    # Load from disk via standard QuantumAnalysis
-    qa = epr.QuantumAnalysis(fname, do_print_info=False)
-    res_all = qa.analyze_all_variations(cos_trunc=6, fock_trunc=7, print_result=False)
-    assert set(res_all.keys()) == {"v0", "v1"}
-    f_df = qa.results.get_frequencies_ND(vs="gap")
+    # In-memory handoff via from_arrays AND disk reload produce identical results
+    qa_mem = pda.to_quantum_analysis(do_print_info=False)
+    qa_disk = epr.QuantumAnalysis(fname, do_print_info=False)
+    res_mem = qa_mem.analyze_all_variations(cos_trunc=6, fock_trunc=7, print_result=False)
+    res_disk = qa_disk.analyze_all_variations(cos_trunc=6, fock_trunc=7, print_result=False)
+    assert set(res_mem.keys()) == {"v0", "v1"}
+    np.testing.assert_allclose(res_mem["v0"]["f_ND"], res_disk["v0"]["f_ND"], rtol=1e-12)
+    f_df = qa_mem.results.get_frequencies_ND(vs="gap")
     assert list(f_df.columns) == [20.0, 30.0]
+
+
+def test_real_palace_transmon_amr_fixture():
+    """Verify against official AWS Palace transmon_amr reference output (3 AMR passes)."""
+    fixture_dir = Path(__file__).parent / "data" / "palace_transmon_amr"
+    cfg_path = fixture_dir / "transmon_amr.json"
+
+    parsed_latest = parse_palace_output(fixture_dir, config_path=cfg_path, amr_iteration="latest")
+    parsed_1 = parse_palace_output(fixture_dir, config_path=cfg_path, amr_iteration=1)
+    parsed_2 = parse_palace_output(fixture_dir, config_path=cfg_path, amr_iteration=2)
+    parsed_3 = parse_palace_output(fixture_dir, config_path=cfg_path, amr_iteration=3)
+
+    # Top-level eig.csv is the final (3rd) solve, NOT iteration2!
+    assert parsed_latest["selected_amr_iteration"] == 3
+    assert parsed_latest["data_dir"] == fixture_dir
+    np.testing.assert_allclose(
+        parsed_latest["freqs_GHz"],
+        [4.401766590719, 5.707782637994],
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(parsed_3["freqs_GHz"], parsed_latest["freqs_GHz"], rtol=1e-14)
+    assert parsed_1["freqs_GHz"][0] == pytest.approx(4.291377978227, rel=1e-12)
+    assert parsed_2["freqs_GHz"][0] == pytest.approx(4.358521766935, rel=1e-12)
+
+    # Convergence table: 3 rows with top-level solve last; error norm kept separate from Solved Elements
+    conv = parsed_latest["convergence"]
+    assert list(conv["Pass Number"]) == [1, 2, 3]
+    assert np.all(np.isnan(conv["Solved Elements"].to_numpy()))
+    np.testing.assert_allclose(
+        conv["Error Indicator Norm"].to_numpy(),
+        [0.2865252105010, 0.2302674966564, 0.1693366889592],
+        rtol=1e-12,
+    )
+    assert parsed_latest["convergence_f_pass"].iloc[-1, 0] == pytest.approx(4.401766590719, rel=1e-12)
+
+    # End-to-end quantization via from_palace_output matches QuantumAnalysis.from_arrays directly
+    qa = from_palace_output(fixture_dir, config_path=cfg_path, cos_trunc=8, fock_trunc=9)
+    assert qa.data_filename is None  # stays in-memory without writing into fixture_dir
+    res = qa.results["0"]
+    assert 4100.0 < res["f_ND"].iloc[0] < 4400.0
+    assert res["chi_ND"].iloc[0, 0] > 150.0
+    assert res["chi_ND"].iloc[0, 1] > 0.1
+
+    # Direct comparison against QuantumAnalysis.from_arrays with energies
+    dom = parsed_latest["domain_energies"]
+    energies = {
+        m: {
+            "U_E": float(dom["E_elec"][m]),
+            "U_H": float(dom["E_mag"][m]),
+            "U_tot_cap": float(dom["E_elec"][m] + dom["E_cap"][m]),
+            "U_tot_ind": float(dom["E_mag"][m] + dom["E_ind"][m]),
+            "U_norm": float(dom["E_elec"][m] + dom["E_cap"][m]),
+        }
+        for m in range(2)
+    }
+    qa_direct = epr.QuantumAnalysis.from_arrays(
+        freqs_GHz=parsed_latest["freqs_GHz"],
+        Ljs_H=[1.486e-8],
+        Cjs_F=[5.5e-15],
+        p_signed=parsed_latest["Pm"] * parsed_latest["Sm"],
+        p_cap=parsed_latest["Pm_cap"],
+        Qs=parsed_latest["Qs"],
+        junction_names=["j_3"],
+        energies=energies,
+    )
+    qa_direct.analyze_all_variations(cos_trunc=8, fock_trunc=9, print_result=False)
+    np.testing.assert_allclose(res["f_ND"].to_numpy(), qa_direct.results["0"]["f_ND"].to_numpy(), rtol=1e-12)
+    np.testing.assert_allclose(
+        res["chi_ND"].to_numpy(), qa_direct.results["0"]["chi_ND"].to_numpy(), rtol=1e-12
+    )
+
+
+def test_explicit_junctions_excludes_linear_inductor_port(tmp_path):
+    """Config with both a JJ (port 3) and a linear inductor (port 4) can select only port 3."""
+    out_dir = tmp_path / "postpro"
+    cfg_path = tmp_path / "with_linear_inductor.json"
+    _write_palace_transmon_fixture(out_dir, cfg_path)
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["Boundaries"]["LumpedPort"].append(
+        {"Index": 4, "Attributes": [13], "L": 5.0e-9, "Direction": "+Z"}
+    )
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
+    # By default both L>0 ports are collected in config; explicit junctions= restricts to the JJ
+    parsed_cfg = parse_palace_config(cfg_path)
+    assert set(parsed_cfg["junction_ports"].keys()) == {3, 4}
+
+    parsed = parse_palace_output(
+        out_dir,
+        config_path=cfg_path,
+        junctions={"jQ": {"port_index": 3, "Lj_henries": 14.86e-9, "Cj_farads": 2.0e-15}},
+    )
+    assert list(parsed["junctions"].keys()) == ["jQ"]
+    assert parsed["Pm"].shape == (2, 1)
 
 
 def test_run_palace_subprocess_mock(tmp_path, monkeypatch):

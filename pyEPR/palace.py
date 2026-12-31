@@ -17,10 +17,8 @@ from __future__ import annotations
 
 import json
 import os
-import pickle
 import re
 import subprocess
-import tempfile
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
@@ -29,7 +27,7 @@ import numpy as np
 import pandas as pd
 from addict import Dict as AddictDict
 
-from . import config, logger
+from . import logger
 
 __all__ = [
     "PalaceDistributedAnalysis",
@@ -133,6 +131,14 @@ def parse_palace_config(
         Normalized metadata with keys ``"raw"``, ``"output_dir"``,
         ``"lumped_ports"``, ``"junction_ports"``, ``"coupling_ports"``,
         ``"eigenmode"``, ``"amr"``, ``"model"``, and ``"order"``.
+
+    Notes
+    -----
+    Every ``LumpedPort`` entry with ``L > 0`` is placed in ``junction_ports``
+    by default.  If your Palace model also contains a linear lumped inductor
+    with ``L > 0``, pass explicit ``junctions={...}`` to
+    :func:`parse_palace_output`, :class:`PalaceDistributedAnalysis`, or
+    :func:`from_palace_output` so that only Josephson junctions are quantized.
     """
     if isinstance(config_or_path, Mapping):
         raw = dict(config_or_path)
@@ -168,6 +174,8 @@ def parse_palace_config(
             coupling_ports[idx] = port
 
     solver = raw.get("Solver", {})
+    model = dict(raw.get("Model", {}))
+    amr_cfg = dict(model.get("Refinement") or solver.get("AMR") or {})
     return {
         "raw": raw,
         "output_dir": output_dir,
@@ -175,8 +183,8 @@ def parse_palace_config(
         "junction_ports": junction_ports,
         "coupling_ports": coupling_ports,
         "eigenmode": dict(solver.get("Eigenmode", {})),
-        "amr": dict(solver.get("AMR", {})),
-        "model": dict(raw.get("Model", {})),
+        "amr": amr_cfg,
+        "model": model,
         "order": solver.get("Order"),
         "problem": problem,
     }
@@ -448,6 +456,24 @@ def _parse_single_palace_csv_dir(
 
     err_df = _read_palace_csv(data_dir / "error-indicators.csv")
 
+    palace_meta: Dict[str, Any] = {}
+    meta_path = data_dir / "palace.json"
+    if meta_path.is_file():
+        try:
+            palace_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            palace_meta = {}
+    prob_meta = palace_meta.get("Problem", {}) if isinstance(palace_meta, Mapping) else {}
+    mesh_elements = prob_meta.get("MeshElements")
+    dofs = prob_meta.get("DegreesOfFreedom")
+    mesh_info = None
+    if mesh_elements is not None or dofs is not None:
+        mesh_info = {}
+        if mesh_elements is not None:
+            mesh_info["MeshElements"] = int(mesh_elements)
+        if dofs is not None:
+            mesh_info["DegreesOfFreedom"] = int(dofs)
+
     junc_specs = _resolve_junction_specs(
         parsed_cfg, junctions, list(epr_ports.keys())
     )
@@ -552,6 +578,10 @@ def _parse_single_palace_csv_dir(
         "domain_energies": domain_energies,
         "surface_loss": surface_loss,
         "error_indicators": err_df,
+        "mesh_elements": int(mesh_elements) if mesh_elements is not None else None,
+        "dofs": int(dofs) if dofs is not None else None,
+        "mesh": mesh_info,
+        "palace_meta": palace_meta,
         "eig_df": eig_df,
     }
 
@@ -565,7 +595,9 @@ def parse_palace_output(
     """Parse an AWS Palace eigenmode output directory into EPR quantities.
 
     Handles both direct CSV directories and adaptive mesh refinement (AMR)
-    layouts containing ``iteration1/``, ``iteration2/``, ... subdirectories.
+    layouts.  Following AWS Palace's output convention, ``iteration1/``,
+    ``iteration2/``, ... store archived solves from previous meshes while the
+    top-level ``output_dir`` always holds the most recent (final) solve.
 
     Parameters
     ----------
@@ -574,12 +606,22 @@ def parse_palace_output(
     config_path : str, path-like, or mapping, optional
         Palace configuration JSON/JSONC file or dictionary providing lumped
         port ``L`` / ``C`` values.  Optional if ``junctions`` supplies them.
+        Note that every ``LumpedPort`` with ``L > 0`` in the config is treated
+        as a Josephson junction by default (including any linear lumped
+        inductor); pass ``junctions=`` to select specific junction ports.
     junctions : mapping or sequence of mapping, optional
         Explicit junction metadata overriding or replacing config ports, e.g.
-        ``{"jQ": {"port_index": 3, "Lj_henries": 14.86e-9}}``.
+        ``{"jQ": {"port_index": 3, "Lj_henries": 14.86e-9}}``.  Use this when
+        the model contains linear lumped inductors (``L > 0``) that should not
+        be treated as Josephson junctions.
     amr_iteration : {"latest", "all"} or int, optional
-        Which AMR iteration to parse as the primary result when ``iterationN/``
-        subdirectories exist.  Default ``"latest"``.
+        Which AMR pass to parse as the primary result when ``iterationN/``
+        subdirectories exist.  ``"latest"`` (default) selects the top-level
+        output directory when a top-level ``eig.csv`` is present (falling back
+        to the highest ``iterationN`` only if no top-level ``eig.csv`` exists).
+        Integer values select a specific 1-based pass number (where ``1..N``
+        correspond to ``iteration1..iterationN`` and ``N + 1`` is the
+        top-level final solve).
 
     Returns
     -------
@@ -590,47 +632,51 @@ def parse_palace_output(
     """
     out_path = Path(output_dir)
     if config_path is None:
-        candidates = sorted(out_path.glob("*.json"))
+        candidates = sorted(
+            p for p in out_path.glob("*.json") if p.name.lower() != "palace.json"
+        )
         if len(candidates) == 1:
             config_path = candidates[0]
     parsed_cfg = parse_palace_config(config_path) if config_path is not None else None
 
     iter_dirs = _find_amr_iterations(out_path)
+    has_top_level = (out_path / "eig.csv").is_file()
     amr_history: "OrderedDict[int, Dict[str, Any]]" = OrderedDict()
 
     if iter_dirs:
-        if amr_iteration == "latest":
-            selected_iter = iter_dirs[-1][0]
-            all_parse_iters = iter_dirs
-        elif amr_iteration == "all":
-            selected_iter = iter_dirs[-1][0]
-            all_parse_iters = iter_dirs
+        all_passes: List[Tuple[int, Path]] = list(iter_dirs)
+        if has_top_level:
+            final_pass_num = iter_dirs[-1][0] + 1
+            all_passes.append((final_pass_num, out_path))
+
+        if amr_iteration in ("latest", "all"):
+            selected_iter = all_passes[-1][0]
         elif isinstance(amr_iteration, (int, np.integer)):
             selected_iter = int(amr_iteration)
-            matched = [pair for pair in iter_dirs if pair[0] == selected_iter]
-            if not matched:
+            if not any(pass_num == selected_iter for pass_num, _ in all_passes):
                 raise FileNotFoundError(
                     f"AMR iteration {selected_iter} not found under {str(out_path)!r}. "
-                    f"Available iterations: {[k for k, _ in iter_dirs]}."
+                    f"Available passes: {[k for k, _ in all_passes]}."
                 )
-            all_parse_iters = iter_dirs
         else:
             raise ValueError(
                 f"Invalid amr_iteration={amr_iteration!r}; expected 'latest', 'all', or int."
             )
 
-        for it_num, it_dir in all_parse_iters:
-            amr_history[it_num] = _parse_single_palace_csv_dir(
-                it_dir, parsed_cfg, junctions
+        for pass_num, pass_dir in all_passes:
+            amr_history[pass_num] = _parse_single_palace_csv_dir(
+                pass_dir, parsed_cfg, junctions
             )
         primary = dict(amr_history[selected_iter])
         primary["selected_amr_iteration"] = selected_iter
 
-        # Build pyEPR convergence summary across AMR passes
+        # Build convergence summary across all AMR passes (including the
+        # top-level final solve as the last row when present).
         prev_freqs = None
         conv_rows = []
         f_pass_rows = OrderedDict()
-        for it_num, item in amr_history.items():
+        has_dofs = any(item.get("dofs") is not None for item in amr_history.values())
+        for pass_num, item in amr_history.items():
             freqs = item["freqs_GHz"]
             if prev_freqs is None or len(prev_freqs) != len(freqs):
                 delta_pct = np.nan
@@ -640,17 +686,28 @@ def parse_palace_output(
                 )
             prev_freqs = freqs
             err_df = item.get("error_indicators")
-            solved_dofs = np.nan
-            if err_df is not None and "Norm" in err_df.columns:
-                solved_dofs = float(err_df["Norm"].iloc[-1])
-            conv_rows.append(
-                {
-                    "Pass Number": int(it_num),
-                    "Solved Elements": solved_dofs,
-                    "Max Delta Freq. %": delta_pct,
-                }
+            err_norm = (
+                float(err_df["Norm"].iloc[-1])
+                if err_df is not None and "Norm" in err_df.columns
+                else np.nan
             )
-            f_pass_rows[it_num] = pd.Series(freqs, index=range(len(freqs)))
+            solved_elems = (
+                int(item["mesh_elements"])
+                if item.get("mesh_elements") is not None
+                else np.nan
+            )
+            row: Dict[str, Any] = {
+                "Pass Number": int(pass_num),
+                "Solved Elements": solved_elems,
+                "Max Delta Freq. %": delta_pct,
+                "Error Indicator Norm": err_norm,
+            }
+            if has_dofs:
+                row["Degrees of Freedom"] = (
+                    int(item["dofs"]) if item.get("dofs") is not None else np.nan
+                )
+            conv_rows.append(row)
+            f_pass_rows[pass_num] = pd.Series(freqs, index=range(len(freqs)))
         primary["convergence"] = pd.DataFrame(conv_rows)
         primary["convergence_f_pass"] = pd.DataFrame(f_pass_rows).transpose()
         primary["amr_iterations"] = amr_history
@@ -666,12 +723,89 @@ def parse_palace_output(
     return primary
 
 
+def _parsed_to_from_arrays_spec(
+    parsed: Mapping[str, Any],
+    *,
+    modes: Optional[List[int]] = None,
+    variables: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Convert one :func:`parse_palace_output` result into a ``QuantumAnalysis.from_arrays`` spec."""
+    n_tot_modes = len(parsed["freqs_GHz"])
+    sel_modes = list(range(n_tot_modes)) if modes is None else [int(m) for m in modes]
+    junc_specs = parsed["junctions"]
+    jnames = list(junc_specs.keys())
+
+    dom_e = parsed["domain_energies"]
+    surf_loss = parsed["surface_loss"]
+    q_ext = parsed["port_Q_ext"]
+
+    qm_coupling = (
+        {f"port_{pidx}": np.asarray(qarr, dtype=np.float64)[sel_modes] for pidx, qarr in q_ext.items()}
+        if q_ext
+        else None
+    )
+
+    dissipatives: Dict[str, np.ndarray] = OrderedDict()
+    for dom_id, parr in dom_e.get("p_elec_domain", {}).items():
+        dissipatives[f"p_elec_dom_{dom_id}"] = np.asarray(parr, dtype=np.float64)[sel_modes]
+    for dom_id, parr in dom_e.get("p_mag_domain", {}).items():
+        dissipatives[f"p_mag_dom_{dom_id}"] = np.asarray(parr, dtype=np.float64)[sel_modes]
+    for sid, parr in surf_loss.get("p_surf", {}).items():
+        dissipatives[f"p_surf_{sid}"] = np.asarray(parr, dtype=np.float64)[sel_modes]
+    for sid, qarr in surf_loss.get("Q_surf", {}).items():
+        dissipatives[f"Q_surf_{sid}"] = np.asarray(qarr, dtype=np.float64)[sel_modes]
+
+    energies: Optional[Dict[int, Dict[str, float]]] = None
+    has_dom_energies = any(k in dom_e for k in ("E_elec", "E_mag", "E_cap", "E_ind"))
+    if has_dom_energies:
+        energies = OrderedDict()
+        for idx_out, m in enumerate(sel_modes):
+            u_e = (
+                float(dom_e["E_elec"][m])
+                if "E_elec" in dom_e
+                else float(max(1.0 - float(np.sum(parsed["Pm_cap"][m])), 0.0))
+            )
+            u_h = (
+                float(dom_e["E_mag"][m])
+                if "E_mag" in dom_e
+                else float(max(1.0 - float(np.sum(parsed["Pm"][m])), 0.0))
+            )
+            e_cap_m = float(dom_e["E_cap"][m]) if "E_cap" in dom_e else 0.0
+            e_ind_m = float(dom_e["E_ind"][m]) if "E_ind" in dom_e else 0.0
+            u_tot_cap = (u_e + e_cap_m) if ("E_elec" in dom_e or "E_cap" in dom_e) else 1.0
+            u_tot_ind = (u_h + e_ind_m) if ("E_mag" in dom_e or "E_ind" in dom_e) else 1.0
+            energies[idx_out] = {
+                "U_E": u_e,
+                "U_H": u_h,
+                "U_tot_cap": u_tot_cap,
+                "U_tot_ind": u_tot_ind,
+                "U_norm": u_tot_cap,
+            }
+
+    p_signed = parsed["Pm"][sel_modes, :] * parsed["Sm"][sel_modes, :]
+    return {
+        "freqs_GHz": parsed["freqs_GHz"][sel_modes],
+        "Ljs_H": [float(junc_specs[jn]["Lj_henries"]) for jn in jnames],
+        "Cjs_F": [float(junc_specs[jn]["Cj_farads"]) for jn in jnames],
+        "p_signed": p_signed,
+        "p_cap": parsed["Pm_cap"][sel_modes, :],
+        "Qs": parsed["Qs"][sel_modes],
+        "junction_names": jnames,
+        "variables": dict(variables or {}),
+        "Qm_coupling": qm_coupling,
+        "dissipatives": dissipatives or None,
+        "energies": energies,
+        "mesh": parsed.get("mesh"),
+        "convergence": parsed.get("convergence"),
+        "convergence_f_pass": parsed.get("convergence_f_pass"),
+    }
+
+
 class PalaceDistributedAnalysis:
     """AWS Palace equivalent of :class:`~pyEPR.DistributedAnalysis`.
 
     Adapts one Palace eigenmode run or a parametric sweep of Palace output
-    directories into pyEPR's standard variation-indexed results container and
-    saves a ``QuantumAnalysis``-compatible data archive.
+    directories directly into :meth:`~pyEPR.QuantumAnalysis.from_arrays`.
 
     Parameters
     ----------
@@ -681,9 +815,13 @@ class PalaceDistributedAnalysis:
         mapping ``{variation_label: path_or_spec}``.
     config_path : str, path-like, or mapping, optional
         Default Palace configuration JSON/JSONC file used across variations
-        when per-variation configs are not supplied.
+        when per-variation configs are not supplied.  Every ``LumpedPort``
+        with ``L > 0`` is treated as a Josephson junction unless ``junctions``
+        is given explicitly.
     junctions : mapping or sequence, optional
-        Optional junction definitions overriding config values.
+        Optional junction definitions overriding config values.  Pass this
+        explicitly if the model includes linear lumped inductors (``L > 0``)
+        that should not be quantized as junctions.
     project_name, design_name : str, optional
         Metadata labels stored in ``pinfo``.
     amr_iteration : {"latest", "all"} or int, optional
@@ -694,8 +832,9 @@ class PalaceDistributedAnalysis:
         sweep plotting (``vs_variations``, ``plot_hamiltonian_results``) works
         identically to HFSS parametric sweeps.
     data_filename : str or path-like, optional
-        Target path for saved results archive (defaults inside the first
-        Palace output directory or a temporary file if read-only).
+        Optional archive path when persisting results to disk via
+        :meth:`QuantumAnalysis.from_arrays`.  When omitted, analysis stays
+        in-memory unless ``save=True`` is requested explicitly.
     """
 
     def __init__(
@@ -709,12 +848,16 @@ class PalaceDistributedAnalysis:
         variation_variables: Optional[Mapping[str, Mapping[str, Any]]] = None,
         data_filename: Optional[Union[str, os.PathLike]] = None,
     ):
+        self.project_name = project_name
+        self.design_name = design_name
         self.default_config_path = config_path
         self.junctions_override = junctions
         self.amr_iteration = amr_iteration
         self.variation_variables = dict(variation_variables or {})
         self.results: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
         self.parsed: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._variations_data: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._qa = None
 
         def _cfg_for_var(var_key: str, default_val):
             if (
@@ -760,9 +903,10 @@ class PalaceDistributedAnalysis:
             }
 
         self.variations = list(self._variation_specs.keys())
+        self._explicit_data_filename = data_filename is not None
         first_out = self._variation_specs[self.variations[0]]["output_dir"]
         if data_filename is not None:
-            self.data_filename = str(Path(data_filename))
+            self.data_filename: Optional[str] = str(Path(data_filename))
         else:
             self.data_filename = str(first_out / f"{project_name}_{design_name}_palace.npz")
 
@@ -773,22 +917,15 @@ class PalaceDistributedAnalysis:
             ports=AddictDict(),
             options=AddictDict(method_calc_P_mj="palace_port_epr"),
         )
-        self.pinfo.save = lambda: {
-            "project_name": project_name,
-            "design_name": design_name,
-            "junctions": dict(self.pinfo.junctions),
-            "ports": dict(self.pinfo.ports),
-            "options": dict(self.pinfo.options),
-        }
 
     def do_EPR_analysis(
         self,
         variations: Optional[List[str]] = None,
         modes: Optional[List[int]] = None,
         append_analysis: bool = False,
-        save: bool = True,
-    ) -> Tuple[str, List[str]]:
-        """Populate pyEPR ``results`` from Palace outputs and optionally save.
+        save: Optional[bool] = None,
+    ) -> Tuple[Optional[str], List[str]]:
+        """Parse Palace outputs and populate ``results`` via ``QuantumAnalysis.from_arrays``.
 
         Parameters
         ----------
@@ -799,19 +936,24 @@ class PalaceDistributedAnalysis:
         append_analysis : bool, optional
             Preserve previously analyzed variations if already present.
         save : bool, optional
-            Persist results to ``self.data_filename`` when finished.
+            Persist the archive to ``self.data_filename`` via
+            :meth:`~pyEPR.QuantumAnalysis.from_arrays`.  Defaults to ``True``
+            when ``data_filename`` was provided explicitly, else ``False``
+            (in-memory only).
 
         Returns
         -------
         tuple
-            ``(data_filename, analyzed_variations)``.
+            ``(data_filename_or_None, analyzed_variations)``.
         """
+        from .core_quantum_analysis import QuantumAnalysis  # pylint: disable=import-outside-toplevel
+
         target_vars = list(self.variations if variations is None else [str(v) for v in variations])
         if not append_analysis:
-            self.results = OrderedDict()
+            self._variations_data = OrderedDict()
 
         for var in target_vars:
-            if append_analysis and var in self.results:
+            if append_analysis and var in self._variations_data:
                 continue
             spec = self._variation_specs[var]
             parsed = parse_palace_output(
@@ -822,181 +964,51 @@ class PalaceDistributedAnalysis:
             )
             self.parsed[var] = parsed
 
-            n_tot_modes = len(parsed["freqs_GHz"])
-            sel_modes = list(range(n_tot_modes)) if modes is None else [int(m) for m in modes]
-            junc_specs = parsed["junctions"]
-            jnames = list(junc_specs.keys())
-
             if not self.pinfo.junctions:
-                for jn, js in junc_specs.items():
+                for jn, js in parsed["junctions"].items():
                     self.pinfo.junctions[jn] = AddictDict(js)
             if parsed.get("config") and not self.pinfo.ports:
                 for pidx in parsed["config"]["coupling_ports"]:
                     self.pinfo.ports[f"port_{pidx}"] = AddictDict(port_index=pidx)
 
-            Ljs = pd.Series(
-                {jn: float(junc_specs[jn]["Lj_henries"]) for jn in jnames}, dtype="float64"
-            )
-            Cjs = pd.Series(
-                {jn: float(junc_specs[jn]["Cj_farads"]) for jn in jnames}, dtype="float64"
-            )
-            freqs_bare_GHz = pd.Series(
-                {idx_out: float(parsed["freqs_GHz"][m]) for idx_out, m in enumerate(sel_modes)},
-                dtype="float64",
-            )
-            Qs_bare = pd.Series(
-                {idx_out: float(parsed["Qs"][m]) for idx_out, m in enumerate(sel_modes)},
-                dtype="float64",
+            self._variations_data[var] = _parsed_to_from_arrays_spec(
+                parsed, modes=modes, variables=spec["variables"]
             )
 
-            Om = OrderedDict()
-            Pm = OrderedDict()
-            Pm_cap = OrderedDict()
-            Sm = OrderedDict()
-            Qm_coupling = OrderedDict()
-            SOL = OrderedDict()
-            I_peak = OrderedDict()
-            V_peak = OrderedDict()
-            ansys_energies = OrderedDict()
-
-            dom_e = parsed["domain_energies"]
-            surf_loss = parsed["surface_loss"]
-            q_ext = parsed["port_Q_ext"]
-
-            for idx_out, m in enumerate(sel_modes):
-                Om[idx_out] = pd.Series(
-                    {"freq_GHz": float(parsed["freqs_GHz"][m])}, dtype="float64"
-                )
-                Pm[idx_out] = pd.Series(
-                    {jn: float(parsed["Pm"][m, j]) for j, jn in enumerate(jnames)},
-                    dtype="float64",
-                )
-                Pm_cap[idx_out] = pd.Series(
-                    {jn: float(parsed["Pm_cap"][m, j]) for j, jn in enumerate(jnames)},
-                    dtype="float64",
-                )
-                Sm[idx_out] = pd.Series(
-                    {f"s_{jn}": int(parsed["Sm"][m, j]) for j, jn in enumerate(jnames)},
-                    dtype="int64",
-                )
-                I_peak[idx_out] = pd.Series(
-                    {jn: float(parsed["I_peak"][m, j]) for j, jn in enumerate(jnames)},
-                    dtype="float64",
-                )
-                V_peak[idx_out] = pd.Series(
-                    {jn: float(parsed["V_peak"][m, j]) for j, jn in enumerate(jnames)},
-                    dtype="float64",
-                )
-
-                # Coupling external Qs (external ports or fallback to mode Q)
-                qc_row: Dict[Any, float] = OrderedDict()
-                if q_ext:
-                    for pidx, qarr in q_ext.items():
-                        qc_row[f"port_{pidx}"] = float(qarr[m])
-                else:
-                    for jn in jnames:
-                        qc_row[f"Q_coupling_{jn}"] = float(parsed["Qs"][m])
-                Qm_coupling[idx_out] = pd.Series(qc_row, dtype="float64")
-
-                u_e = float(dom_e["E_elec"][m]) if "E_elec" in dom_e else float(max(1.0 - np.sum(parsed["Pm_cap"][m]), 0.0))
-                u_h = float(dom_e["E_mag"][m]) if "E_mag" in dom_e else float(max(1.0 - np.sum(parsed["Pm"][m]), 0.0))
-                e_cap_m = float(dom_e["E_cap"][m]) if "E_cap" in dom_e else 0.0
-                e_ind_m = float(dom_e["E_ind"][m]) if "E_ind" in dom_e else 0.0
-                u_tot_cap = (u_e + e_cap_m) if ("E_elec" in dom_e or "E_cap" in dom_e) else 1.0
-                u_tot_ind = (u_h + e_ind_m) if ("E_mag" in dom_e or "E_ind" in dom_e) else 1.0
-
-                ansys_energies[idx_out] = {
-                    "U_E": u_e,
-                    "U_H": u_h,
-                    "U_tot_cap": u_tot_cap,
-                    "U_tot_ind": u_tot_ind,
-                    "U_norm": u_tot_cap,
-                }
-
-                sol_dict: Dict[str, float] = {"U_H": u_h, "U_E": u_e}
-                for dom_id, parr in dom_e.get("p_elec_domain", {}).items():
-                    sol_dict[f"p_elec_dom_{dom_id}"] = float(parr[m])
-                for dom_id, parr in dom_e.get("p_mag_domain", {}).items():
-                    sol_dict[f"p_mag_dom_{dom_id}"] = float(parr[m])
-                for sid, parr in surf_loss.get("p_surf", {}).items():
-                    sol_dict[f"p_surf_{sid}"] = float(parr[m])
-                for sid, qarr in surf_loss.get("Q_surf", {}).items():
-                    sol_dict[f"Q_surf_{sid}"] = float(qarr[m])
-                SOL[idx_out] = pd.Series(sol_dict, dtype="float64")
-
-            raw_vars = spec["variables"]
-            hfss_vars = pd.Series(
-                {
-                    (k if str(k).startswith("_") else f"_{k}"): v
-                    for k, v in raw_vars.items()
-                },
-                dtype="object",
-            )
-            if hfss_vars.empty and len(target_vars) > 1:
-                hfss_vars = pd.Series({"_variation": var}, dtype="object")
-
-            mode_labels = list(range(len(sel_modes)))
-            var_res = AddictDict()
-            var_res["Pm"] = pd.DataFrame(Pm).transpose()
-            var_res["Pm_cap"] = pd.DataFrame(Pm_cap).transpose()
-            var_res["Sm"] = pd.DataFrame(Sm).transpose()
-            var_res["Om"] = pd.DataFrame(Om)
-            var_res["sols"] = pd.DataFrame(SOL).transpose()
-            var_res["Qm_coupling"] = pd.DataFrame(Qm_coupling).transpose()
-            var_res["Ljs"] = Ljs
-            var_res["Cjs"] = Cjs
-            var_res["Qs"] = Qs_bare
-            var_res["freqs_hfss_GHz"] = freqs_bare_GHz
-            var_res["hfss_variables"] = hfss_vars
-            var_res["modes"] = mode_labels
-            var_res["I_peak"] = pd.Series(I_peak)
-            var_res["V_peak"] = pd.Series(V_peak)
-            var_res["ansys_energies"] = ansys_energies
-            var_res["mesh"] = None
-            var_res["convergence"] = parsed["convergence"]
-            var_res["convergence_f_pass"] = parsed["convergence_f_pass"]
-            var_res["error_indicators"] = parsed["error_indicators"]
-            self.results[var] = var_res
-
-        if save:
-            self.save()
+        should_save = self._explicit_data_filename if save is None else bool(save)
+        target_file = self.data_filename if should_save else None
+        self._qa = QuantumAnalysis.from_arrays(
+            variations_data=self._variations_data,
+            project_name=self.project_name,
+            design_name=self.design_name,
+            method_name="palace_port_epr",
+            do_print_info=False,
+            data_filename=target_file,
+        )
+        self.results = OrderedDict(self._qa.data.results)
         logger.info("Palace EPR extraction complete for variations: %s", list(self.results.keys()))
-        return self.data_filename, list(self.results.keys())
+        return (self._qa.data_filename if should_save else None), list(self.results.keys())
 
-    def save(
-        self,
-        filename: Optional[Union[str, os.PathLike]] = None,
-        project_info: Optional[dict] = None,
-    ) -> str:
-        """Save Palace EPR results in ``QuantumAnalysis`` archive format."""
-        if filename is not None:
-            self.data_filename = str(filename)
-        if project_info is None:
-            project_info = self.pinfo.save()
-
-        out_path = Path(self.data_filename)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        to_save = dict(project_info=project_info, results=dict(self.results))
-        try:
-            with open(out_path, "wb") as handle:
-                pickle.dump(to_save, handle)
-        except OSError:
-            fd, tmp_name = tempfile.mkstemp(suffix=".npz", prefix="pyepr_palace_")
-            os.close(fd)
-            self.data_filename = tmp_name
-            with open(tmp_name, "wb") as handle:
-                pickle.dump(to_save, handle)
-        return self.data_filename
-
-    def to_quantum_analysis(self, do_print_info: bool = False, save_first: bool = True, **kwargs):
-        """Return a :class:`~pyEPR.QuantumAnalysis` bound to these Palace results."""
+    def to_quantum_analysis(self, do_print_info: bool = False, **kwargs):
+        """Return a :class:`~pyEPR.QuantumAnalysis` built via :meth:`QuantumAnalysis.from_arrays`."""
         from .core_quantum_analysis import QuantumAnalysis  # pylint: disable=import-outside-toplevel
 
-        if not self.results:
-            self.do_EPR_analysis(save=save_first)
-        elif save_first or not Path(self.data_filename).is_file():
-            self.save()
-        return QuantumAnalysis(self.data_filename, do_print_info=do_print_info, **kwargs)
+        if not self._variations_data:
+            self.do_EPR_analysis(save=False)
+
+        qa_kwargs = dict(kwargs)
+        qa_kwargs.setdefault("project_name", self.project_name)
+        qa_kwargs.setdefault("design_name", self.design_name)
+        qa_kwargs.setdefault("method_name", "palace_port_epr")
+        if self._explicit_data_filename and "data_filename" not in qa_kwargs:
+            qa_kwargs["data_filename"] = self.data_filename
+        self._qa = QuantumAnalysis.from_arrays(
+            variations_data=self._variations_data,
+            do_print_info=do_print_info,
+            **qa_kwargs,
+        )
+        self.results = OrderedDict(self._qa.data.results)
+        return self._qa
 
 
 def from_palace_output(
@@ -1021,7 +1033,9 @@ def from_palace_output(
     output_dir : str, path-like, mapping, or sequence
         Palace output directory or variation sweep specification.
     config_path : str, path-like, or mapping, optional
-        Palace configuration JSON/JSONC file.
+        Palace configuration JSON/JSONC file.  Every ``LumpedPort`` with
+        ``L > 0`` is treated as a Josephson junction by default; pass
+        ``junctions=`` when linear lumped inductors are also present.
     junctions : mapping or sequence, optional
         Explicit junction metadata overriding config lumped ports.
     analyze : bool, optional
@@ -1030,13 +1044,13 @@ def from_palace_output(
     cos_trunc, fock_trunc, use_full_cos :
         Quantization options passed to ``analyze_all_variations``.
     amr_iteration : {"latest", "all"} or int, optional
-        AMR iteration selector.  Default ``"latest"``.
+        AMR iteration selector.  Default ``"latest"`` (top-level final solve).
     variation_variables : mapping, optional
         Optional sweep variable mapping per variation.
     do_print_info : bool, optional
         Whether to print summary variation tables.  Default ``False``.
     data_filename : str or path-like, optional
-        Archive save path.
+        Optional archive save path.  When omitted, stays in-memory.
     ``**analyze_kwargs``
         Forwarded to :meth:`~pyEPR.QuantumAnalysis.analyze_all_variations`.
 
@@ -1054,8 +1068,11 @@ def from_palace_output(
         variation_variables=variation_variables,
         data_filename=data_filename,
     )
-    pda.do_EPR_analysis(save=True)
-    qa = pda.to_quantum_analysis(do_print_info=do_print_info, save_first=False)
+    pda.do_EPR_analysis(save=False)
+    qa = pda.to_quantum_analysis(
+        do_print_info=do_print_info,
+        data_filename=data_filename,
+    )
     if analyze:
         qa.analyze_all_variations(
             cos_trunc=cos_trunc,

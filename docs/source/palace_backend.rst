@@ -22,15 +22,28 @@ Key Capabilities
 
 * **Native Palace CSV/JSONC parsing** — reads ``eig.csv``, ``port-EPR.csv``,
   ``port-V.csv``, ``port-I.csv``, ``port-Q.csv``, ``domain-E.csv``,
-  ``surface-Q.csv``, and ``error-indicators.csv``, including Adaptive Mesh
-  Refinement (AMR) ``iterationN/`` folders.
+  ``surface-Q.csv``, ``error-indicators.csv``, and optional ``palace.json``
+  mesh metadata, including Adaptive Mesh Refinement (AMR) ``iterationN/``
+  folders (with the top-level directory as the latest/final pass, matching
+  Palace's AMR output convention).
 * **Non-negative participations & gauge-fixed signs** — enforces :math:`p_{mj} \ge 0`
   in ``Pm`` and extracts gauge-invariant multi-junction relative signs ``Sm``
   from complex port phasors by aligning every eigenmode to its dominant port.
-* **Drop-in QuantumAnalysis handoff** — :class:`~pyEPR.PalaceDistributedAnalysis`
-  writes the exact archive layout expected by :class:`~pyEPR.QuantumAnalysis`, and
+* **Drop-in QuantumAnalysis handoff via ``from_arrays``** — :class:`~pyEPR.PalaceDistributedAnalysis`
+  hands parsed arrays and domain energies directly to
+  :meth:`~pyEPR.QuantumAnalysis.from_arrays` (in-memory by default, with
+  optional on-disk persistence via ``data_filename``), and
   :func:`~pyEPR.from_palace_output` completes extraction and diagonalization in
   one call.
+
+.. note::
+
+   **Lumped ports with linear inductors:** by default, every ``LumpedPort``
+   with ``L > 0`` in the Palace config is treated as a Josephson junction.
+   If your model also includes a linear lumped inductor (``L > 0``), pass
+   explicit ``junctions={"jQ": {"port_index": 3, "Lj_henries": 14.86e-9}}``
+   to :func:`~pyEPR.from_palace_output` or :class:`~pyEPR.PalaceDistributedAnalysis`
+   so that only Josephson junctions are quantized.
 
 Quick Example
 -------------
