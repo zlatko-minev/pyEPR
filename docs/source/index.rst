@@ -133,6 +133,7 @@ Contents
    without_hfss.rst
    pyaedt_backend.rst
    palace_backend.rst
+   solvers.rst
    tutorials.rst
    troubleshooting.rst
 
