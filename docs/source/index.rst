@@ -133,6 +133,7 @@ Contents
    without_hfss.rst
    pyaedt_backend.rst
    palace_backend.rst
+   tensor_network.rst
    tutorials.rst
    troubleshooting.rst
 

@@ -1346,17 +1346,19 @@ class QuantumAnalysis(object):
         self,
         variation: str,
         cos_trunc: int = None,
-        fock_trunc: int = None,
+        fock_trunc=None,
         print_result: bool = True,
         junctions: List = None,
         modes: List = None,
         use_full_cos: bool = False,
+        solver: str = "auto",
+        non_linear_potential=None,
     ):
         """Compute the quantum Hamiltonian parameters for a single variation.
 
         This is the core analysis method.  It extracts EPR participation matrices
         from the stored data, applies perturbation theory, and optionally performs
-        numerical diagonalization via QuTiP.
+        numerical diagonalization.
 
         Parameters
         ----------
@@ -1368,9 +1370,9 @@ class QuantumAnalysis(object):
             enable numerical diagonalization; if either is ``None``, only
             perturbation-theory results are computed.  Ignored when
             ``use_full_cos=True``.
-        fock_trunc : int, optional
-            Fock space truncation (number of levels per mode).  Typical values:
-            5–10.  Memory scales as ``fock_trunc ** n_modes``.
+        fock_trunc : int or sequence of int, optional
+            Fock space truncation (number of levels per mode, or a per-mode
+            sequence of length ``len(modes)``).  Typical values: 5–10.
         print_result : bool, optional
             Print a formatted summary table of results.  Defaults to ``True``.
         junctions : list, optional
@@ -1382,11 +1384,18 @@ class QuantumAnalysis(object):
             ``do_EPR_analysis`` — the DataFrame index retains the original mode
             numbers, not a zero-based re-index.  Defaults to all modes.
         use_full_cos : bool, optional
-            If ``True``, use the exact matrix-exponential cosine
-            ``cos(φ) = (e^{iφ} + e^{-iφ}) / 2`` instead of the truncated Taylor
+            If ``True``, use the exact cosine correction
+            ``cos(φ) - 1 + φ²/2`` instead of the truncated Taylor
             series.  Recommended for strongly anharmonic circuits such as
             **fluxonium**, where large zero-point phase fluctuations (φ_zpf ≳ 1)
             make the low-order expansion inaccurate.  Default ``False``.
+        solver : {"auto", "dvr", "qutip"}, optional
+            Eigensolver backend passed to
+            :func:`~pyEPR.calcs.back_box_numeric.epr_numerical_diagonalization`.
+            Default ``"auto"``.
+        non_linear_potential : callable or sequence of callable, optional
+            Optional custom nonlinear potential forwarded to
+            :func:`~pyEPR.calcs.back_box_numeric.epr_numerical_diagonalization`.
 
         Returns
         -------
@@ -1416,7 +1425,9 @@ class QuantumAnalysis(object):
         self.n_modes = len(modes)
         self.modes[variation] = modes
 
-        if (fock_trunc is None) or (cos_trunc is None and not use_full_cos):
+        if (fock_trunc is None) or (
+            cos_trunc is None and not use_full_cos and non_linear_potential is None
+        ):
             fock_trunc = cos_trunc = None
 
         if print_result:
@@ -1455,7 +1466,9 @@ class QuantumAnalysis(object):
         CHI_O1 = divide_diagonal_by_2(CHI_O1)  # Make the diagonals alpha
 
         # Numerical diag
-        if fock_trunc is not None and (cos_trunc is not None or use_full_cos):
+        if fock_trunc is not None and (
+            cos_trunc is not None or use_full_cos or non_linear_potential is not None
+        ):
             f1_ND, CHI_ND = epr_numerical_diagonalization(
                 freqs_hfss,
                 Ljs,
@@ -1463,6 +1476,8 @@ class QuantumAnalysis(object):
                 cos_trunc=cos_trunc,
                 fock_trunc=fock_trunc,
                 use_full_cos=use_full_cos,
+                non_linear_potential=non_linear_potential,
+                solver=solver,
             )
         else:
             f1_ND, CHI_ND = None, None

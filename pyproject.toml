@@ -81,6 +81,10 @@ pyaedt = [
 com = [
     "pywin32; platform_system == 'Windows'",
 ]
+# Tensor-network / GPU tensor contractions (e.g. CUDA 13: pip install cupy-cuda13x cuquantum-cu13)
+tn = [
+    "cuquantum-python; platform_system == 'Linux'",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
